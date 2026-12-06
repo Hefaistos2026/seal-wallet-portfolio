@@ -8,6 +8,7 @@ Private balances are invisible to every portfolio tracker, so until now a privat
 **Private Portfolio** fixes that without giving up privacy. It values the public *and* the private balance with **CoinGecko onchain data**, draws 30-day sparklines, computes a **private P&L in the browser**, shows CoinGecko's token facts on tap, and makes a shareable card. Your address, amounts and history never leave the device.
 
 - Live on [seal.army/wallet](https://seal.army/wallet/) (Chrome Web Store listing: Seal Wallet)
+- **Demo video (72 s):** [watch on X](https://x.com/sealdotarmy/status/2129551588725240102)
 
 <p><img src="screenshots/1-portfolio.png" width="300" alt="Private Portfolio"> <img src="screenshots/2-share-card.png" width="520" alt="Share card (sample numbers)"></p>
 <p><sub>Left: the portfolio tab. Right: the share card (sample numbers): percentages only, no address, no amounts.</sub></p>
