@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Seal Wallet",
   "short_name": "Seal Wallet",
-  "version": "0.14.16",
+  "version": "0.14.17",
   "description": "Seal Wallet by seal.army: a private Solana wallet. Private sends and swaps, Ops buys, .ring names, sealed auctions, encrypted chat.",
   "minimum_chrome_version": "116",
   "action": {

@@ -151,20 +151,37 @@ export async function portfolioView(c: Ctx) {
           <span class="pfv"><b class="${l.all >= 0 ? "okc" : "bad"}">${esc(usd(l.all))}</b><small>${l.pc != null ? esc(pct(l.pc)) + " open" : ""}${l.p.realized ? ` · ${esc(usd(l.p.realized))} realized` : ""}</small></span></li>`).join("")}</ul>
         <button id="pfShare" class="btn ghost small">share card (no address, no amounts)</button>`
         : `<p class="tiny">no private history yet.</p>`;
-      const sh = document.getElementById("pfShare"); if (sh) sh.onclick = () => shareCard(lines.slice(0, 3).map(l => ({ s: l.p.symbol, pc: l.pc })));
+      // the card gets percentages only: each token's share of the private value and its open P&L, plus the total P&L %
+      const held = lines.filter(l => (l.v ?? 0) > 0), tv = held.reduce((x, l) => x + (l.v ?? 0), 0), tb = lines.reduce((x, l) => x + l.base, 0);
+      const sh = document.getElementById("pfShare"); if (sh) sh.onclick = () => shareCard({
+        total: tb > 0 ? (sum / tb) * 100 : null,
+        rows: held.sort((a, b) => (b.v ?? 0) - (a.v ?? 0)).slice(0, 5).map(l => ({ s: l.p.symbol, share: tv > 0 ? ((l.v ?? 0) / tv) * 100 : 0, pc: l.pc })) });
     } catch (e) { c.err(e); $("pfPnl").innerHTML = `<p class="tiny">couldn't read your history, try again.</p>` }
   };
 }
 
 // a shareable image: symbols and percentages only (no address, no amounts, no USD values)
-function shareCard(top: { s: string; pc: number | null }[]) {
+function shareCard(d: { total: number | null; rows: { s: string; share: number; pc: number | null }[] }) {
   const cv = document.createElement("canvas"); cv.width = 1200; cv.height = 630; const g = cv.getContext("2d")!;
-  g.fillStyle = "#070707"; g.fillRect(0, 0, 1200, 630); g.strokeStyle = "#2e2d24"; g.lineWidth = 4; g.strokeRect(24, 24, 1152, 582);
-  g.fillStyle = "#8c8878"; g.font = "28px ui-monospace, Menlo, monospace"; g.fillText("my private portfolio · Seal Wallet", 72, 110);
-  top.forEach((t, i) => {
-    g.fillStyle = "#e6e0cd"; g.font = "600 64px system-ui, sans-serif"; g.fillText("$" + t.s, 72, 230 + i * 120);
-    g.fillStyle = (t.pc ?? 0) >= 0 ? "#9fc28a" : "#c8553d"; g.textAlign = "right"; g.fillText(t.pc == null ? "—" : `${t.pc >= 0 ? "+" : ""}${t.pc.toFixed(1)}%`, 1128, 230 + i * 120); g.textAlign = "left";
+  const C = ["#d9823b", "#9fc28a", "#747152", "#c8553d", "#8fb3c9"], pcs = (v: number | null) => (v == null ? "—" : `${v >= 0 ? "+" : ""}${v.toFixed(Math.abs(v) < 10 ? 1 : 0)}%`);
+  g.fillStyle = "#070707"; g.fillRect(0, 0, 1200, 630);
+  g.strokeStyle = "#ffffff08"; g.lineWidth = 1; for (let x = 0; x < 1200; x += 48) { g.beginPath(); g.moveTo(x, 0); g.lineTo(x, 630); g.stroke() } for (let y = 0; y < 630; y += 48) { g.beginPath(); g.moveTo(0, y); g.lineTo(1200, y); g.stroke() }
+  g.strokeStyle = "#2e2d24"; g.lineWidth = 4; g.strokeRect(24, 24, 1152, 582);
+  g.fillStyle = "#8c8878"; g.font = "26px ui-monospace, Menlo, monospace"; g.fillText("my private portfolio · Seal Wallet", 72, 96);
+  // headline: total private P&L
+  g.fillStyle = "#8c8878"; g.font = "24px ui-monospace, Menlo, monospace"; g.fillText("private P&L", 72, 168);
+  g.fillStyle = (d.total ?? 0) >= 0 ? "#9fc28a" : "#c8553d"; g.font = "800 112px system-ui, sans-serif"; g.fillText(pcs(d.total), 64, 274);
+  // allocation bar: each token's share of the private value
+  let x = 72; const W = 1056, rows = d.rows.length ? d.rows : [{ s: "—", share: 100, pc: null }];
+  rows.forEach((r, i) => { const w = Math.max(6, (r.share / 100) * W); g.fillStyle = C[i % C.length]; g.fillRect(x, 320, Math.min(w, 72 + W - x), 18); x += w });
+  // rows: symbol, share, open P&L
+  rows.forEach((r, i) => {
+    const y = 396 + i * 36; if (y > 560) return;
+    g.fillStyle = C[i % C.length]; g.fillRect(72, y - 16, 14, 14);
+    g.fillStyle = "#e6e0cd"; g.font = "600 28px system-ui, sans-serif"; g.fillText("$" + r.s, 100, y);
+    g.fillStyle = "#8c8878"; g.font = "24px ui-monospace, Menlo, monospace"; g.fillText(`${r.share.toFixed(0)}% of the bag`, 360, y);
+    g.fillStyle = (r.pc ?? 0) >= 0 ? "#9fc28a" : "#c8553d"; g.textAlign = "right"; g.font = "600 28px system-ui, sans-serif"; g.fillText(pcs(r.pc), 1128, y); g.textAlign = "left";
   });
-  g.fillStyle = "#8c8878"; g.font = "24px ui-monospace, Menlo, monospace"; g.fillText("seal.army · private on Solana · prices by CoinGecko", 72, 570);
+  g.fillStyle = "#8c8878"; g.font = "22px ui-monospace, Menlo, monospace"; g.fillText("seal.army · private on Solana · prices by CoinGecko", 72, 586);
   cv.toBlob(b => { if (!b) return; const a = document.createElement("a"); a.href = URL.createObjectURL(b); a.download = "seal-portfolio.png"; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000) });
 }

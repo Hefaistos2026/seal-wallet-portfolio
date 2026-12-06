@@ -9,7 +9,8 @@ Private balances are invisible to every portfolio tracker, so until now a privat
 
 - Live on [seal.army/wallet](https://seal.army/wallet/) (Chrome Web Store listing: Seal Wallet)
 
-<p><img src="screenshots/1-portfolio.png" width="300" alt="Private Portfolio"> <img src="screenshots/2-share-card.png" width="520" alt="Share card"></p>
+<p><img src="screenshots/1-portfolio.png" width="300" alt="Private Portfolio"> <img src="screenshots/2-share-card.png" width="520" alt="Share card (sample numbers)"></p>
+<p><sub>Left: the portfolio tab. Right: the share card (sample numbers): percentages only, no address, no amounts.</sub></p>
 
 ## What is new since 1 December 2026
 
@@ -20,6 +21,7 @@ Everything in this list was built during the hackathon (1–15 Dec). The rest of
 | 0.14.10 | **Private Portfolio** tab (`src/portfolio.ts`): public + private totals in USD, 24h change, 30-day sparklines, token cards, private average-cost P&L, share card |
 | 0.14.10–0.14.13 | Solflare Private Mode compatibility (same private balance in both wallets) |
 | 0.14.14–0.14.16 | Ring Portal: move value between the private balance and 39 other chains |
+| 0.14.17 | **Safety check before an Ops buy** (ok / caution / risky with the reasons, from CoinGecko token data) and a **new share card**: total private P&L, allocation bar, each token's share and open P&L, percentages only |
 | new | [`examples/price-proxy`](examples/price-proxy): a standalone CoinGecko proxy with the exact routes the portfolio calls, so anyone can run the data side themselves |
 
 ## How the CoinGecko API is used
@@ -31,6 +33,7 @@ The wallet never calls CoinGecko directly and never holds an API key. It sends *
 | USD value, 24h change, market cap, liquidity, volume of every holding (≤30 per call) | `/api/term/market?mints=` | `GET /onchain/simple/networks/solana/token_price/{addresses}` with `include_market_cap`, `include_24hr_vol`, `include_24hr_price_change`, `include_total_reserve_in_usd` |
 | 30-day sparklines + the price of the day of every past receipt (P&L) | `/api/term/daily?mint=` | `GET /onchain/networks/solana/tokens/{address}/pools` (top pool), then `GET /onchain/networks/solana/pools/{pool}/ohlcv/day` (≤180 daily closes) |
 | Token card: CoinGecko score, verified flag, holders, top-10 share, mint/freeze authority, honeypot flag | `/api/term/tokinfo?mint=` | `GET /onchain/networks/solana/tokens/{address}/info` |
+| Safety check before an Ops buy: liquidity, pool age, holders, top-10 share, authorities, honeypot flag, CoinGecko score → ok / caution / risky (our own rules) | `/api/term/safety?mint=` | `GET /onchain/networks/solana/tokens/{address}/info`, `GET /onchain/networks/solana/tokens/{address}`, `GET /onchain/networks/solana/tokens/{address}/pools` |
 
 The P&L is average-cost: every receipt (deposit, received, swap in) is valued at the CoinGecko daily close of its day; every outflow realizes against the average cost. It runs entirely in `src/portfolio.ts`, on history the wallet decrypts locally. "Data provided by CoinGecko" is shown under the portfolio and on the share card.
 

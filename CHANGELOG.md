@@ -1,5 +1,9 @@
 # Seal Wallet changelog
 
+## 0.14.17 · 2026-12-06
+- **Safety check before an Ops buy**: paste a token address and the wallet shows ok / caution / risky with the reasons (liquidity, pool age, holders and top-10 share, mint and freeze authority, honeypot flag, CoinGecko score). Risky tokens ask once more before the buy. Data from CoinGecko, checks are seal.army's own, only the token address is sent.
+- **New portfolio share card**: your total private P&L, an allocation bar and each token's share of the bag with its open P&L. Still percentages only: no address, no amounts.
+
 ## 0.14.16 · 2026-12-04
 - Source cleanup: comments only, no change in behavior.
 

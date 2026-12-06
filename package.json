@@ -1,6 +1,6 @@
 {
   "name": "seal-wallet",
-  "version": "0.14.16",
+  "version": "0.14.17",
   "private": true,
   "description": "Seal Wallet by seal.army: a Solana wallet (Chrome extension) with private sends, .ring names, sealed auctions and an encrypted messenger.",
   "type": "module",

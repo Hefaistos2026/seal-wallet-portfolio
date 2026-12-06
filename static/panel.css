@@ -122,3 +122,6 @@ select.hsel { margin-top:8px; padding:7px 9px; font:500 12.5px var(--mono); back
 /* Ring Portal (0.14.14) */
 #ptOrd .row { cursor:default } #ptOrd .row small { min-width:92px } #ptOrd .row b.mono { color:var(--ink); font-size:12px } #ptOrd h3 .ok { color:var(--ok) }
 #ptQ p { margin:8px 0 0 } #ptOrd .warn.tiny { color:var(--orange) }
+
+/* safety check under the Ops token address */
+.warnc { color:var(--orange, #d9823b) } #bSafe { margin:4px 0 8px } #bSafe p { margin:2px 0 } #bSafe .sfb { font-size:13px } #bSafe .sfs { opacity:.7 }

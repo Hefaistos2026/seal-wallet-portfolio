@@ -22,7 +22,7 @@ export async function opsView(c: Ctx) {
   const { $, esc, note, busyRun } = c;
   $("view").innerHTML = `<div class="card"><span class="k">Ops Balance</span><div id="oBal" class="tiny">…</div>
       <p class="tiny" id="oInfo"></p><button id="oRef" class="chip">refresh</button></div>
-    <div class="card"><h3>buy a token</h3><label>token address (mint)<input id="bMint" spellcheck="false" placeholder="paste the token's address"></label>
+    <div class="card"><h3>buy a token</h3><label>token address (mint)<input id="bMint" spellcheck="false" placeholder="paste the token's address"></label><div id="bSafe" class="tiny"></div>
       <p class="k">pay from</p><div class="acts" id="bFromBox">${[["private", "private SOL"], ["ops", "Ops SOL"], ["public", "public SOL"]].map(([v, l]) => `<button class="chip${v === from ? " on" : ""}" data-from="${v}">${l}</button>`).join("")}</div>
       <p class="tiny" id="bFromNote"></p>
       <label>amount (SOL)<input id="bAmt" inputmode="decimal"></label><div class="acts"><button class="chip" data-pct="25">25%</button><button class="chip" data-pct="50">50%</button><button class="chip" data-pct="100">Max</button></div>
@@ -103,8 +103,25 @@ ${q.prepaid_private_move ? "\n includes 0.000025 SOL for moving the change to yo
     slip = b.dataset.slip!; (document.getElementById("slipCustom") as HTMLInputElement).value = "";
     document.querySelectorAll("[data-slip]").forEach(x => x.classList.toggle("on", x === b));
   }));
+  // safety badge for the pasted token: CoinGecko facts turned into flags by seal.army's rules (only the mint is sent)
+  let safe: { mint: string; level: string } | null = null;
+  const checkSafety = async () => {
+    const m = ($("bMint") as HTMLInputElement).value.trim(), el = $("bSafe");
+    if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(m)) { el.innerHTML = ""; safe = null; return }
+    if (safe?.mint === m) return;
+    el.textContent = "checking the token…";
+    try {
+      const d = await (await fetch(`${R.ORIGIN}/api/term/safety?mint=${m}`)).json();
+      if (($("bMint") as HTMLInputElement).value.trim() !== m || !d?.level) { if (!d?.level) el.textContent = ""; return }
+      safe = { mint: m, level: d.level };
+      const head = d.level === "ok" ? `<b class="okc">✓ no red flags</b>` : d.level === "caution" ? `<b class="warnc">⚠ caution</b>` : `<b class="bad">⛔ risky</b>`;
+      el.innerHTML = `<p class="sfb">${head}${d.facts?.symbol ? ` · $${esc(d.facts.symbol)}` : ""}</p>${(d.flags || []).map((f: any) => `<p>${f.level === "risk" ? "⛔" : f.level === "caution" ? "⚠" : "·"} ${esc(f.text)}</p>`).join("")}<p class="sfs">CoinGecko data · seal.army's own checks · not advice</p>`;
+    } catch { el.textContent = "" }
+  };
+  ($("bMint") as HTMLInputElement).addEventListener("input", () => void checkSafety());
   $("bGo").onclick = () => busyRun("bGo", async () => {
     const mint = ($("bMint") as HTMLInputElement).value.trim();
+    if (/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(mint)) { await checkSafety(); if (safe?.mint === mint && safe.level === "risk" && !(await c.ask("This token has red flags (see the safety check under the address). Buy anyway?"))) return }
     const amt = parseUnits(($("bAmt") as HTMLInputElement).value, 9), sl = slippage();
     if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(mint)) throw new Error("paste the token's mint address");
     const o = await getOps();
