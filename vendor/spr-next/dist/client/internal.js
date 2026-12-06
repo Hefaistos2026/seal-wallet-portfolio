@@ -1,0 +1,301 @@
+import { assertIsSignature, getAddressEncoder, getBase58Encoder, getBase64Decoder, getBase64Encoder, } from "@solana/kit";
+import { HasherFailure, MAX_POSEIDON_INPUTS, poseidon as hash } from "../hasher/index.js";
+import { bytesToBigInt } from "../interface/bytes.js";
+import { INPUT_TREES } from "../interface/tree-slot.js";
+import { hashBytes } from "../hasher/index.js";
+import { treeAddress } from "../interface/pda/index.js";
+import { composeSignal as composeTransportSignal, } from "../services/signal.js";
+import { TransportFailure, checkedEndpoint } from "../services/transport.js";
+import { ClientError, hasherError } from "./error.js";
+/** The client's own tree id keeps its configured address, any other id is the pool's tree PDA. */
+export function inputTreeAddress(client, treeId) {
+    return treeId === client.treeId ? client.tree : treeAddress(treeId);
+}
+export const BN254_MODULUS = 21888242871839275222246405745257275088548364400416034343698204186575808495617n;
+const addressEncoder = getAddressEncoder();
+const base58Encoder = getBase58Encoder();
+const base64Decoder = getBase64Decoder();
+const base64Encoder = getBase64Encoder();
+/**
+ * Service URLs must be https, or http to loopback.
+ *
+ * This is stricter than a general "prefer TLS" default because of what these
+ * two endpoints carry. The indexer's response says which UTXOs an identity
+ * owns, and the prover's request carries the witness. In plaintext both are
+ * readable by anyone on the path, which is the whole privacy property of a
+ * shielded protocol, not a hardening nicety. A tamperer can also feed altered
+ * merkle proofs or root indices and steer the client into proving against
+ * state it did not choose.
+ *
+ * `allowInsecureHttp` exists for deployments where the transport is already
+ * private -- an indexer inside your own VPC, a service mesh terminating TLS
+ * elsewhere. It is opt-in so that choice is deliberate and greppable rather
+ * than the silent default.
+ */
+export function checkedServiceUrl(value, field, allowInsecureHttp = false) {
+    try {
+        return checkedEndpoint(value, { field, allowInsecureHttp, allowLoopbackHttp: true });
+    }
+    catch (error) {
+        if (!(error instanceof TransportFailure))
+            throw error;
+        throw new ClientError("CLIENT_INVALID_CONFIG", { details: { field } });
+    }
+}
+export function checkedBytes(value, length, field) {
+    if (!(value instanceof Uint8Array) || value.length !== length) {
+        throw new ClientError("CLIENT_INVALID_LENGTH", {
+            details: {
+                field,
+                expected: length,
+                actual: value instanceof Uint8Array ? value.length : -1,
+            },
+        });
+    }
+    return new Uint8Array(value);
+}
+export function bigintToBytes(value, name, length = 32) {
+    if (value < 0n || value >= 1n << BigInt(length * 8)) {
+        throw new ClientError("CLIENT_INVALID_INTEGER", { details: { field: name, length } });
+    }
+    const result = new Uint8Array(length);
+    let remaining = value;
+    for (let index = length - 1; index >= 0; index--) {
+        result[index] = Number(remaining & 0xffn);
+        remaining >>= 8n;
+    }
+    return result;
+}
+export function field(value, name) {
+    if (value < 0n || value >= BN254_MODULUS) {
+        throw new ClientError("CLIENT_INVALID_FIELD", { details: { field: name } });
+    }
+    return value;
+}
+export function bytesField(bytes, name) {
+    if (bytes.length > 32) {
+        throw new ClientError("CLIENT_FIELD_TOO_LONG", {
+            details: { field: name, actual: bytes.length, maximum: 32 },
+        });
+    }
+    return field(bytesToBigInt(bytes), name);
+}
+export function poseidon(inputs) {
+    if (inputs.length < 1 || inputs.length > MAX_POSEIDON_INPUTS) {
+        throw hasherError("InvalidNumFields");
+    }
+    inputs.forEach((value, index) => field(value, `poseidon[${String(index)}]`));
+    try {
+        return bytesToBigInt(hash(inputs.map((value) => bigintToBytes(value, "poseidon input"))));
+    }
+    catch (cause) {
+        if (!(cause instanceof HasherFailure))
+            throw cause;
+        throw hasherError(cause.code, cause);
+    }
+}
+export function hashChain(values) {
+    const first = values[0];
+    if (first === undefined)
+        return 0n;
+    let result = first;
+    for (let index = 1; index < values.length; index++) {
+        const value = values[index];
+        if (value === undefined)
+            throw hasherError("EmptyInput");
+        result = poseidon([result, value]);
+    }
+    return result;
+}
+/**
+ * Folds three elements per Poseidon call. The fold carries no length tag, so it
+ * is injective only over the fixed-length public-input chains of one circuit.
+ */
+export function hashChain4(values) {
+    const first = values[0];
+    if (first === undefined)
+        return 0n;
+    let result = first;
+    for (let index = 1; index < values.length; index += 3) {
+        result = poseidon([
+            result,
+            values[index] ?? 0n,
+            values[index + 1] ?? 0n,
+            values[index + 2] ?? 0n,
+        ]);
+    }
+    return result;
+}
+/**
+ * The packed `input_flags` public input: bit 0 carries the dummy-input policy
+ * and input `i`'s three-bit tree index sits at bits `1 + 3 * i` through
+ * `3 + 3 * i`, for a total width of `1 + 3 * inputs` bits. The circuit decodes
+ * that fixed width and asserts every input's private tree slot equals the index
+ * published here, which is what binds the tree a proof opened against to the
+ * tree the program queues that input's nullifier into. Mirrors Rust
+ * `pack_input_flags`.
+ */
+export function inputFlags(allowDummyInputs, treeIndexes) {
+    let flags = allowDummyInputs ? 1n : 0n;
+    treeIndexes.forEach((treeIndex, index) => {
+        if (!Number.isSafeInteger(treeIndex)) {
+            throw new ClientError("CLIENT_INVALID_INTEGER", { details: { field: "treeIndex" } });
+        }
+        if (treeIndex < 0 || treeIndex >= INPUT_TREES) {
+            throw new ClientError("CLIENT_INPUT_TREE_INDEX_RANGE", {
+                details: { index, treeIndex, max: INPUT_TREES - 1 },
+            });
+        }
+        flags |= BigInt(treeIndex) << BigInt(1 + 3 * index);
+    });
+    return flags;
+}
+export function rightHashChain(values) {
+    const last = values.at(-1);
+    if (last === undefined)
+        return 0n;
+    let result = last;
+    for (let index = values.length - 2; index >= 0; index -= 1) {
+        result = poseidon([values[index], result]);
+    }
+    return result;
+}
+/**
+ * Folds three elements per Poseidon call from the right: the chain starts at
+ * the last element and every group of up to three preceding elements, in
+ * order, folds as `Poseidon(g0, g1, g2, h)`. The short group is the leftmost
+ * one and its elements stay left-aligned, so an all-zero suffix folds to a
+ * value that depends on its length alone and SPP can seed the fold from that
+ * constant. Mirrors Rust `create_right_hash_chain_4_from_slice`; the
+ * cached-commitment chain uses it.
+ */
+export function rightHashChain4(values) {
+    const last = values.at(-1);
+    if (last === undefined)
+        return 0n;
+    let result = last;
+    for (let end = values.length - 1; end > 0;) {
+        const start = Math.max(end - 3, 0);
+        const group = [0n, 0n, 0n, result];
+        for (let index = start; index < end; index += 1) {
+            group[index - start] = values[index];
+        }
+        result = poseidon(group);
+        end = start;
+    }
+    return result;
+}
+export function hashBytesBigInt(bytes) {
+    if (bytes.length !== 32) {
+        throw new ClientError("CLIENT_INVALID_LENGTH", {
+            details: { field: "hash_bytes input", expected: 32, actual: bytes.length },
+        });
+    }
+    return bytesToBigInt(hashBytes(bytes));
+}
+export function addressBytes(value) {
+    try {
+        return new Uint8Array(addressEncoder.encode(value));
+    }
+    catch {
+        throw new ClientError("CLIENT_INVALID_BASE58", { details: { field: "address" } });
+    }
+}
+export function signatureBytes(value) {
+    try {
+        assertIsSignature(value);
+        return new Uint8Array(base58Encoder.encode(value));
+    }
+    catch {
+        throw new ClientError("CLIENT_INVALID_BASE58", { details: { field: "signature" } });
+    }
+}
+export function decodeBase64(value, fieldName) {
+    if (typeof value !== "string") {
+        throw new ClientError("CLIENT_INVALID_BASE64", { details: { field: fieldName } });
+    }
+    try {
+        const result = new Uint8Array(base64Encoder.encode(value));
+        if (base64Decoder.decode(result) === value)
+            return result;
+    }
+    catch {
+        // Kit codec failures are mapped below.
+    }
+    throw new ClientError("CLIENT_INVALID_BASE64", { details: { field: fieldName } });
+}
+export function composeSignal(context, method) {
+    try {
+        return composeTransportSignal(context);
+    }
+    catch (error) {
+        if (!(error instanceof TransportFailure))
+            throw error;
+        if (error.kind === "context") {
+            throw new ClientError("CLIENT_INVALID_CONTEXT", { details: { field: "timeoutMs", method } });
+        }
+        throw new ClientError("CLIENT_ABORTED", { details: { method } });
+    }
+}
+/**
+ * Settles with `promise`, or rejects with `aborted()` once `signal` aborts, even
+ * when the work behind `promise`, such as an injected fetch, ignores the signal.
+ */
+export function untilAborted(promise, signal, aborted) {
+    return new Promise((resolve, reject) => {
+        const abort = () => reject(aborted());
+        if (signal.signal.aborted)
+            abort();
+        else
+            signal.signal.addEventListener("abort", abort, { once: true });
+        void promise
+            .then(resolve, reject)
+            .finally(() => signal.signal.removeEventListener("abort", abort));
+    });
+}
+export function requestError(method, signal) {
+    return new ClientError(signal.timedOut()
+        ? "CLIENT_TIMEOUT"
+        : signal.signal.aborted
+            ? "CLIENT_ABORTED"
+            : "CLIENT_REQUEST", {
+        details: { method, retryable: signal.timedOut() || !signal.signal.aborted },
+    });
+}
+export function sleep(delayMs, context) {
+    if (delayMs < 0n || delayMs > BigInt(Number.MAX_SAFE_INTEGER)) {
+        throw new ClientError("CLIENT_INVALID_POLL_CONFIG", {
+            details: { field: "delayMs", value: delayMs.toString() },
+        });
+    }
+    return new Promise((resolve, reject) => {
+        if (context?.signal?.aborted === true) {
+            reject(new ClientError("CLIENT_ABORTED"));
+            return;
+        }
+        const finish = () => {
+            context?.signal?.removeEventListener("abort", abort);
+            resolve();
+        };
+        const timeout = setTimeout(finish, Number(delayMs));
+        const abort = () => {
+            clearTimeout(timeout);
+            context?.signal?.removeEventListener("abort", abort);
+            reject(new ClientError("CLIENT_ABORTED"));
+        };
+        context?.signal?.addEventListener("abort", abort, { once: true });
+    });
+}
+/** Whether `candidate` answers indexed requests, callers name the error. */
+export function hasIndexedMethod(candidate) {
+    return (typeof candidate === "object" &&
+        candidate !== null &&
+        typeof Reflect.get(candidate, "proveIndexed") === "function");
+}
+/** Whether `candidate` carries the two proving methods; callers name the error. */
+export function hasProofMethods(candidate) {
+    return (typeof candidate === "object" &&
+        candidate !== null &&
+        typeof Reflect.get(candidate, "prove") === "function" &&
+        typeof Reflect.get(candidate, "proveMerge") === "function");
+}

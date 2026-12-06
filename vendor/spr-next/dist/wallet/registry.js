@@ -1,0 +1,419 @@
+import { AccountRole, address, fixEncoderSize, getAddressDecoder, getAddressEncoder, getBytesEncoder, getProgramDerivedAddress, getStructEncoder, getU8Encoder, transformEncoder, } from "@solana/kit";
+import { compileUnsignedTransaction } from "../flows/compile.js";
+import { DEFAULT_COMPUTE_UNIT_LIMIT } from "../flows/internal.js";
+import { equalBytes, bytesKey } from "../interface/bytes.js";
+import { SYSTEM_PROGRAM, signerAddress, } from "../interface/instructions/index.js";
+import { copyBytes } from "../interface/internal.js";
+import { USER_REGISTRY_PROGRAM_ID } from "../interface/program.js";
+import { isMergeEncryptionScheme } from "../interface/state.js";
+import {} from "../interface/types.js";
+import { ShieldedPublicKey } from "../keypair/public-key.js";
+import { X25519PublicKey } from "../keypair/x25519.js";
+import { ShieldedAddress } from "../keypair/shielded.js";
+import { WalletError, wrapWalletError } from "./error.js";
+const RECORD_SEED = new TextEncoder().encode("zolana/registry/v0");
+const REGISTER = 0;
+const SET_MERGE_ENCRYPTION = 1;
+const UPDATE_KEYS = 2;
+const USER_RECORD_SIZE = 100;
+const addressDecoder = getAddressDecoder();
+const addressEncoder = getAddressEncoder();
+function checkedBytesEncoder(size, name) {
+    return transformEncoder(fixEncoderSize(getBytesEncoder(), size), (value) => copyBytes(value, size, name));
+}
+const registryKeysDataEncoder = getStructEncoder([
+    ["discriminator", getU8Encoder()],
+    ["nullifierPublicKey", checkedBytesEncoder(32, "nullifierPublicKey")],
+    ["viewingPublicKey", checkedBytesEncoder(33, "viewingPublicKey")],
+]);
+const updateKeysDataEncoder = getStructEncoder([
+    ["discriminator", getU8Encoder()],
+    ["viewingPublicKey", checkedBytesEncoder(33, "viewingPublicKey")],
+]);
+const setMergeEncryptionDataEncoder = getStructEncoder([
+    ["discriminator", getU8Encoder()],
+    ["scheme", getU8Encoder()],
+]);
+async function userRecordAddress(owner) {
+    let checkedOwner;
+    try {
+        checkedOwner = address(owner);
+    }
+    catch (cause) {
+        throw new WalletError("WALLET_INVALID_ADDRESS", {
+            details: { field: "owner" },
+            cause,
+        });
+    }
+    try {
+        const [recordAddress, bump] = await getProgramDerivedAddress({
+            programAddress: USER_REGISTRY_PROGRAM_ID,
+            seeds: [RECORD_SEED, addressEncoder.encode(checkedOwner)],
+        });
+        return { address: recordAddress, bump };
+    }
+    catch (cause) {
+        throw new WalletError("WALLET_PDA_DERIVATION", { cause });
+    }
+}
+export async function internalUserRecordAddress(owner) {
+    return (await userRecordAddress(owner)).address;
+}
+export async function internalUserRecordPda(owner) {
+    return userRecordAddress(owner);
+}
+/**
+ * One read of the record for the whole merge build: merging opt-in and the
+ * committed identity are validated against the same snapshot.
+ */
+/** @internal */
+export async function internalMergeRecord(input, context) {
+    const pda = await userRecordAddress(input.owner);
+    const record = await fetchDecodedUserRecordAt({ ...input, pda }, context);
+    if (record === undefined) {
+        throw new WalletError("WALLET_USER_REGISTRY_RECORD_NOT_FOUND", {
+            details: { owner: input.owner },
+        });
+    }
+    return Object.freeze({ ...record, recordAddress: pda.address });
+}
+class Reader {
+    #bytes;
+    #offset = 0;
+    constructor(bytes) {
+        this.#bytes = bytes;
+    }
+    bytes(length) {
+        const end = this.#offset + length;
+        if (end > this.#bytes.length)
+            throw new WalletError("WALLET_INVALID_USER_RECORD");
+        const value = this.#bytes.slice(this.#offset, end);
+        this.#offset = end;
+        return value;
+    }
+    u8() {
+        return this.bytes(1)[0] ?? 0;
+    }
+}
+function decodeRecordBody(data) {
+    if (data.length !== USER_RECORD_SIZE)
+        throw new WalletError("WALLET_INVALID_USER_RECORD");
+    const reader = new Reader(data);
+    if (reader.u8() !== 1)
+        throw new WalletError("WALLET_INVALID_USER_RECORD");
+    const owner = addressDecoder.decode(reader.bytes(32));
+    const bump = reader.u8();
+    const nullifierPublicKey = reader.bytes(32);
+    const viewingPublicKey = reader.bytes(33);
+    const mergeEncryption = reader.u8();
+    if (!isMergeEncryptionScheme(mergeEncryption)) {
+        throw new WalletError("WALLET_INVALID_USER_RECORD");
+    }
+    return Object.freeze({
+        owner,
+        nullifierPublicKey,
+        viewingPublicKey,
+        bump,
+        mergeEncryption,
+    });
+}
+export function decodeUserRecordAccount(account) {
+    if (account.owner !== USER_REGISTRY_PROGRAM_ID) {
+        throw new WalletError("WALLET_USER_RECORD_PROGRAM_MISMATCH");
+    }
+    return decodeRecordBody(account.data);
+}
+function decodeRecord(account, expectedOwner, expectedBump) {
+    const record = decodeUserRecordAccount(account);
+    if (record.owner !== expectedOwner) {
+        throw new WalletError("WALLET_USER_RECORD_OWNER_MISMATCH");
+    }
+    if (record.bump !== expectedBump)
+        throw new WalletError("WALLET_USER_RECORD_BUMP_MISMATCH");
+    return record;
+}
+async function fetchDecodedUserRecord(input, context) {
+    const pda = await userRecordAddress(input.owner);
+    return fetchDecodedUserRecordAt({ ...input, pda }, context);
+}
+async function fetchDecodedUserRecordAt(input, context) {
+    const account = await input.rpc.getAccount(input.pda.address, context);
+    if (account === undefined)
+        return undefined;
+    return decodeRecord(account, input.owner, input.pda.bump);
+}
+export async function fetchUserRecord(input, context) {
+    try {
+        const record = await fetchDecodedUserRecord(input, context);
+        if (record === undefined)
+            return undefined;
+        return Object.freeze({
+            owner: record.owner,
+            nullifierPublicKey: record.nullifierPublicKey,
+            viewingPublicKey: record.viewingPublicKey,
+            mergeEncryption: record.mergeEncryption,
+            bump: record.bump,
+        });
+    }
+    catch (cause) {
+        throw wrapWalletError("WALLET_FETCH_USER_RECORD", cause);
+    }
+}
+export async function fetchUserRecordChecked(input, context) {
+    const record = await fetchUserRecord(input, context);
+    if (record === undefined) {
+        throw new WalletError("WALLET_USER_REGISTRY_RECORD_NOT_FOUND", {
+            details: { owner: input.owner },
+        });
+    }
+    return record;
+}
+export async function isWalletRegistered(input, context) {
+    return (await fetchUserRecord(input, context)) !== undefined;
+}
+function signingPublicKeyFromRecord(owner) {
+    return ShieldedPublicKey.fromEd25519(new Uint8Array(addressEncoder.encode(owner)));
+}
+/** The key format of `fetchViewingKeyOwners`, the compressed viewing key as hex. */
+export function viewingKeyIndex(viewingPublicKey) {
+    return bytesKey(viewingPublicKey instanceof X25519PublicKey ? viewingPublicKey.toBytes() : viewingPublicKey);
+}
+/**
+ * Reads the whole registry in one call. Records this version cannot decode are
+ * skipped.
+ */
+export async function fetchViewingKeyOwners(input, context) {
+    const accounts = await input.rpc.getProgramAccounts(USER_REGISTRY_PROGRAM_ID, context);
+    const owners = new Map();
+    for (const { account } of accounts) {
+        let record;
+        try {
+            record = decodeUserRecordAccount(account);
+        }
+        catch {
+            continue;
+        }
+        owners.set(viewingKeyIndex(record.viewingPublicKey), record.owner);
+    }
+    return owners;
+}
+export function resolvedAddressFromRecord(owner, record) {
+    const signingPublicKey = signingPublicKeyFromRecord(owner);
+    const viewingPublicKey = X25519PublicKey.fromBytes(record.viewingPublicKey);
+    const address = ShieldedAddress.fromPublicKeys(signingPublicKey, record.nullifierPublicKey, viewingPublicKey);
+    // A sender that resolves a recipient here writes this tag onto the output it
+    // creates, so it must be the stable shielded-identity signing tag, not the
+    // viewing key of the moment: a sync delegate can rotate the viewing key while
+    // the signing public key stays put.
+    return Object.freeze({
+        owner,
+        address,
+        viewTag: address.confidentialViewTag(),
+    });
+}
+/** @internal A `ShieldedAddress` passes through, an owner address resolves or throws. */
+export async function resolveShieldedRecipient(input, notRegistered, context) {
+    if (input.recipient instanceof ShieldedAddress)
+        return input.recipient;
+    const registered = await resolveRegisteredAddress({ rpc: input.rpc, owner: input.recipient }, context);
+    if (registered === undefined)
+        throw notRegistered(input.recipient);
+    return registered.address;
+}
+export async function resolveRegisteredAddress(input, context) {
+    const record = await fetchUserRecord(input, context);
+    if (record === undefined)
+        return undefined;
+    return resolvedAddressFromRecord(input.owner, record);
+}
+/**
+ * Rejects when the on-chain record under `owner` publishes keys other than
+ * `keypair`'s. A shielded identity's nullifier key never rotates, so a
+ * difference is an identity conflict rather than stale data.
+ */
+export async function validateRegisteredKeypair(input, context) {
+    const record = await fetchUserRecordChecked({ rpc: input.rpc, owner: input.owner }, context);
+    if (!equalBytes(record.nullifierPublicKey, input.keypair.nullifierPublicKey()) ||
+        !equalBytes(record.viewingPublicKey, input.keypair.viewingPublicKey().toBytes())) {
+        throw new WalletError("WALLET_REGISTERED_KEYPAIR_MISMATCH", {
+            details: { owner: input.owner },
+        });
+    }
+}
+/**
+ * Confidential output view tag for a transfer recipient. A registered owner
+ * uses the tag of its published signing key. An unregistered owner, who can
+ * only be paid by a public withdrawal, uses the zero tag.
+ */
+export async function recipientConfidentialViewTag(input, context) {
+    const record = await fetchUserRecord({ rpc: input.rpc, owner: input.recipient }, context);
+    if (record === undefined)
+        return new Uint8Array(32);
+    return signingPublicKeyFromRecord(input.recipient).confidentialViewTag();
+}
+/**
+ * The two published fields the registry keys a record by. A record matching
+ * both needs no transaction; one differing in either is an identity change,
+ * which only the rotating path may write.
+ */
+function publishedKeysMatch(record, address) {
+    return (equalBytes(record.nullifierPublicKey, address.nullifierPublicKey) &&
+        equalBytes(record.viewingPublicKey, address.viewingPublicKey.toBytes()));
+}
+/**
+ * Registers `address` under `owner`. Returns `undefined` when the record
+ * already holds `address`, and rejects with `WALLET_USER_RECORD_KEYS_MISMATCH`
+ * when it holds other keys: a registration never replaces them, because
+ * payments to `owner` would then go to the new keys.
+ * {@link buildKeyUpdateTransaction} replaces them on purpose.
+ */
+export async function buildRegistrationTransaction(input, context) {
+    try {
+        const pda = await userRecordAddress(input.owner);
+        const existing = await fetchDecodedUserRecordAt({ rpc: input.client, owner: input.owner, pda }, context);
+        const payer = input.payer ?? input.owner;
+        const instruction = await registrationInstruction(input.owner, payer, input.address, existing);
+        if (instruction === undefined)
+            return undefined;
+        const lifetime = await input.client.getLatestBlockhash(context);
+        return compileUnsignedTransaction({
+            feePayer: payer,
+            lifetime,
+            computeUnitLimit: DEFAULT_COMPUTE_UNIT_LIMIT,
+            instructions: [instruction],
+        });
+    }
+    catch (cause) {
+        throw wrapWalletError("WALLET_BUILD_REGISTRATION", cause);
+    }
+}
+/**
+ * Replaces the viewing key in `owner`'s record with `address`'s. Payments to
+ * `owner` then go to the new key, and notes the old key holds stay spendable
+ * only with the old keys. The nullifier key never rotates, so an `address`
+ * with another one rejects with `WALLET_USER_RECORD_NULLIFIER_KEY_MISMATCH`.
+ * Returns `undefined` when the record already holds `address`, and rejects
+ * with `WALLET_USER_REGISTRY_RECORD_NOT_FOUND` when there is no record.
+ * `payer` pays only the transaction fee, since the record already exists.
+ */
+export async function buildKeyUpdateTransaction(input, context) {
+    try {
+        const pda = await userRecordAddress(input.owner);
+        const existing = await fetchDecodedUserRecordAt({ rpc: input.client, owner: input.owner, pda }, context);
+        const instruction = await keyUpdateInstruction(input.owner, input.address, existing);
+        if (instruction === undefined)
+            return undefined;
+        const lifetime = await input.client.getLatestBlockhash(context);
+        return compileUnsignedTransaction({
+            feePayer: input.payer ?? input.owner,
+            lifetime,
+            computeUnitLimit: DEFAULT_COMPUTE_UNIT_LIMIT,
+            instructions: [instruction],
+        });
+    }
+    catch (cause) {
+        throw wrapWalletError("WALLET_BUILD_KEY_UPDATE", cause);
+    }
+}
+/**
+ * Selects the scheme every default merge for `owner` must use, or turns merging
+ * off with `MergeEncryptionScheme.Disabled`. Only the owner signs.
+ */
+export async function buildSetMergeEncryptionTransaction(input, context) {
+    try {
+        const [instruction, lifetime] = await Promise.all([
+            setMergeEncryptionInstruction({ owner: input.owner, scheme: input.scheme }),
+            input.client.getLatestBlockhash(context),
+        ]);
+        return compileUnsignedTransaction({
+            feePayer: input.owner,
+            lifetime,
+            computeUnitLimit: DEFAULT_COMPUTE_UNIT_LIMIT,
+            instructions: [instruction],
+        });
+    }
+    catch (cause) {
+        throw wrapWalletError("WALLET_BUILD_SET_MERGE_ENCRYPTION", cause);
+    }
+}
+async function registrationInstruction(owner, payer, shieldedAddress, existing) {
+    const keys = {
+        owner,
+        nullifierPublicKey: shieldedAddress.nullifierPublicKey,
+        viewingPublicKey: shieldedAddress.viewingPublicKey.toBytes(),
+    };
+    if (existing === undefined)
+        return registerInstruction({ ...keys, payer });
+    if (publishedKeysMatch(existing, shieldedAddress))
+        return undefined;
+    throw new WalletError("WALLET_USER_RECORD_KEYS_MISMATCH", { details: { owner } });
+}
+async function keyUpdateInstruction(owner, shieldedAddress, existing) {
+    if (existing === undefined) {
+        throw new WalletError("WALLET_USER_REGISTRY_RECORD_NOT_FOUND", { details: { owner } });
+    }
+    if (publishedKeysMatch(existing, shieldedAddress))
+        return undefined;
+    if (!equalBytes(existing.nullifierPublicKey, shieldedAddress.nullifierPublicKey)) {
+        throw new WalletError("WALLET_USER_RECORD_NULLIFIER_KEY_MISMATCH", { details: { owner } });
+    }
+    return updateKeysInstruction({
+        owner,
+        viewingPublicKey: shieldedAddress.viewingPublicKey.toBytes(),
+    });
+}
+export async function registerInstruction(input) {
+    const userRecord = await internalUserRecordAddress(signerAddress(input.owner));
+    return {
+        programAddress: USER_REGISTRY_PROGRAM_ID,
+        accounts: [
+            { address: userRecord, role: AccountRole.WRITABLE },
+            signerMeta(input.owner, AccountRole.READONLY_SIGNER),
+            signerMeta(input.payer ?? input.owner, AccountRole.WRITABLE_SIGNER),
+            { address: SYSTEM_PROGRAM, role: AccountRole.READONLY },
+        ],
+        data: registryKeysDataEncoder.encode({
+            discriminator: REGISTER,
+            nullifierPublicKey: input.nullifierPublicKey,
+            viewingPublicKey: input.viewingPublicKey,
+        }),
+    };
+}
+export async function setMergeEncryptionInstruction(input) {
+    if (!isMergeEncryptionScheme(input.scheme)) {
+        throw new WalletError("WALLET_INVALID_MERGE_ENCRYPTION_SCHEME", {
+            details: { scheme: String(input.scheme) },
+        });
+    }
+    const userRecord = await internalUserRecordAddress(signerAddress(input.owner));
+    return {
+        programAddress: USER_REGISTRY_PROGRAM_ID,
+        accounts: [
+            { address: userRecord, role: AccountRole.WRITABLE },
+            signerMeta(input.owner, AccountRole.READONLY_SIGNER),
+        ],
+        data: setMergeEncryptionDataEncoder.encode({
+            discriminator: SET_MERGE_ENCRYPTION,
+            scheme: input.scheme,
+        }),
+    };
+}
+async function updateKeysInstruction(input) {
+    const userRecord = await internalUserRecordAddress(input.owner);
+    return {
+        programAddress: USER_REGISTRY_PROGRAM_ID,
+        accounts: [
+            { address: userRecord, role: AccountRole.WRITABLE },
+            { address: input.owner, role: AccountRole.READONLY_SIGNER },
+        ],
+        data: updateKeysDataEncoder.encode({
+            discriminator: UPDATE_KEYS,
+            viewingPublicKey: input.viewingPublicKey,
+        }),
+    };
+}
+function signerMeta(account, role) {
+    return typeof account === "string"
+        ? { address: signerAddress(account), role }
+        : { address: signerAddress(account), role, signer: account };
+}

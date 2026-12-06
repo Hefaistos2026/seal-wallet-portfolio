@@ -1,0 +1,630 @@
+import { address } from "@solana/kit";
+import { equalBytes, isZero } from "../interface/bytes.js";
+import { ADDRESS_DOMAIN, DUMMY_DOMAIN, UTXO_DOMAIN, ZERO_NULLIFIER_PK, } from "../interface/program.js";
+import { isCanonicalField } from "../interface/canonical-field.js";
+import { CACHE_CAPACITY } from "../interface/state.js";
+import { DEFAULT_TREE_ID, treeIdField } from "../interface/tree-slot.js";
+import { randomBlinding } from "../keypair/bytes.js";
+import { zeroKeyNullifier } from "../keypair/nullifier-key.js";
+import { ShieldedPublicKey } from "../keypair/public-key.js";
+import { Data } from "./data.js";
+import { Mint } from "./asset.js";
+import { TransactionError } from "./error.js";
+import { ZERO_32, checkU64, checked, commitmentPoseidon, copy, decodeAddress, hashBytes, poseidon, rightAlign, } from "./internal.js";
+import { sha256Bytes } from "../keypair/hash.js";
+/**
+ * The ring binding a reconstructed UTXO carries, given the id its reader was
+ * configured with. A reader that supplies none cannot bind ring data to a
+ * policy nobody can enforce, so a payload carrying ring data is refused; a
+ * payload carrying none drops the id rather than committing to a ring the
+ * plaintext never mentioned. Mirrors Rust `resolve_ring_program_id`.
+ */
+export function resolveRingProgramId(ringProgramId, data) {
+    if (!data.ringData())
+        return undefined;
+    if (ringProgramId === undefined) {
+        throw new TransactionError("TRANSACTION_MISSING_RING_PROGRAM_ID");
+    }
+    return ringProgramId;
+}
+// The transact blinding family lives with the key material, next to the merge
+// derivations; it is re-exported here because callers reach for it beside the
+// UTXO hash it feeds, the way Rust re-exports `spr_program::derivation`.
+export { outputBlindingSeed, privateTxBlinding, transactOutputBlinding, } from "../keypair/transact/index.js";
+/** The one range check every tree id passes: a `u16`, the width the tree account stores. */
+export function checkedTreeId(treeId) {
+    if (!Number.isInteger(treeId) || treeId < 0 || treeId > 0xffff) {
+        throw new TransactionError("TRANSACTION_INVALID_TREE_ID", { treeId });
+    }
+    return treeId;
+}
+const DEPOSIT_BLINDING_DOMAIN = new TextEncoder().encode("Deposit");
+/**
+ * Blinding SPP derives for the proofless `deposit` output landing at
+ * `leafIndex` in `tree`. Mirrors Rust `deposit_blinding`. `(tree, leafIndex)`
+ * does not repeat, so no two deposits share a blinding, a UTXO hash, or a
+ * nullifier. Clients read the blinding from the indexer; recompute it here only
+ * to check an indexed record.
+ */
+export function depositBlinding(tree, leafIndex) {
+    if (leafIndex < 0n || leafIndex > 0xffffffffffffffffn) {
+        throw new TransactionError("TRANSACTION_INVALID_POSITION", {
+            position: leafIndex.toString(),
+        });
+    }
+    const index = new Uint8Array(8);
+    new DataView(index.buffer).setBigUint64(0, leafIndex, false);
+    const digest = sha256Bytes(Uint8Array.from([...DEPOSIT_BLINDING_DOMAIN, ...decodeAddress(tree), ...index]));
+    const blinding = new Uint8Array(32);
+    blinding.set(digest.subarray(1), 1);
+    return blinding;
+}
+function commitmentFields(input) {
+    checkU64(input.amount, "amount");
+    const ringDataHash = input.ringDataHash
+        ? checked(input.ringDataHash, 32, "ring data hash")
+        : ZERO_32;
+    if (!input.ringProgramId && !isZero(ringDataHash)) {
+        throw new TransactionError("TRANSACTION_MISSING_RING_PROGRAM_ID");
+    }
+    const ringProgramId = input.ringProgramId
+        ? hashBytes(decodeAddress(input.ringProgramId))
+        : ZERO_32;
+    const ringHash = commitmentPoseidon([ringDataHash, ringProgramId]);
+    const ownerCommitment = commitmentPoseidon([
+        checked(input.owner, 32, "owner hash"),
+        checked(input.blinding, 32, "blinding"),
+    ]);
+    return [
+        rightAlign(Uint8Array.of(input.domain ?? UTXO_DOMAIN)),
+        treeIdField(checkedTreeId(input.treeId)),
+        hashBytes(decodeAddress(input.asset)),
+        rightAlign(bigintToU64(input.amount)),
+        input.dataHash ? checked(input.dataHash, 32, "data hash") : ZERO_32,
+        ringHash,
+        ownerCommitment,
+    ];
+}
+/**
+ * An all-zero ring data hash reaches the commitment as the same field an absent
+ * one does, so the two spellings must not survive as distinct stored values.
+ * This normalizes the hash only; the ring address is deliberately left alone,
+ * because a zero `ringProgramId` commits to `pk_field(0)`, a non-zero field the
+ * circuit reads as ring-bound.
+ */
+function normalizeRingDataHash(ringDataHash) {
+    if (ringDataHash === undefined)
+        return undefined;
+    const value = checked(ringDataHash, 32, "ring data hash");
+    return isZero(value) ? undefined : value;
+}
+function bigintToU64(value) {
+    const output = new Uint8Array(8);
+    new DataView(output.buffer).setBigUint64(0, checkU64(value, "amount"), false);
+    return output;
+}
+/**
+ * `Poseidon(domain, tree_id, asset, amount, data_hash, ring_hash,
+ * owner_utxo_hash)`. A dummy keeps the domain tag, the tree id and the
+ * blinding and zeroes everything else, so it is indistinguishable from a real
+ * commitment while provably carrying nothing.
+ */
+function fullOwnerUtxoHash(input, dummy = false) {
+    if (dummy) {
+        return commitmentPoseidon([
+            rightAlign(Uint8Array.of(DUMMY_DOMAIN)),
+            treeIdField(checkedTreeId(input.treeId)),
+            ZERO_32,
+            ZERO_32,
+            ZERO_32,
+            commitmentPoseidon([ZERO_32, ZERO_32]),
+            commitmentPoseidon([ZERO_32, checked(input.blinding, 32, "blinding")]),
+        ]);
+    }
+    return commitmentPoseidon(commitmentFields(input));
+}
+export function ownerUtxoHash(ownerOrInput, blinding) {
+    if (ownerOrInput instanceof Uint8Array) {
+        if (!blinding)
+            throw new TransactionError("TRANSACTION_INVALID_BLINDING");
+        return commitmentPoseidon([
+            checked(ownerOrInput, 32, "owner hash"),
+            checked(blinding, 32, "blinding"),
+        ]);
+    }
+    return fullOwnerUtxoHash(ownerOrInput);
+}
+export class Utxo {
+    owner;
+    asset;
+    /** Registry-validated address/id pair, retained when supplied. */
+    mint;
+    amount;
+    blinding;
+    data;
+    ringProgramId;
+    constructor(input) {
+        this.owner = input.owner;
+        this.asset = input.asset;
+        if (input.mint !== undefined)
+            this.mint = Mint.checked(input.mint, input.asset);
+        this.amount = checkU64(input.amount, "amount");
+        this.blinding = checked(input.blinding, 32, "blinding");
+        this.data = new Data((input.data ?? new Data()).records());
+        if (input.ringProgramId !== undefined)
+            this.ringProgramId = input.ringProgramId;
+    }
+    /** The commitment of this UTXO in tree `treeId`, under the owner's nullifier public key. */
+    proofInput(nullifierPublicKey, treeId, dataHash, ringDataHash) {
+        const owner = poseidon([
+            this.owner.ownerProofInputHash(),
+            checked(nullifierPublicKey, 32, "nullifier public key"),
+        ]);
+        const input = {
+            owner,
+            asset: this.asset,
+            amount: this.amount,
+            blinding: this.blinding,
+            treeId: checkedTreeId(treeId),
+            ...(dataHash === undefined ? {} : { dataHash }),
+            ...(ringDataHash === undefined ? {} : { ringDataHash }),
+            ...(this.ringProgramId === undefined ? {} : { ringProgramId: this.ringProgramId }),
+        };
+        return Object.freeze({ hash: () => fullOwnerUtxoHash(input) });
+    }
+    hash(nullifierPublicKey, treeId, dataHash, ringDataHash) {
+        return this.proofInput(nullifierPublicKey, treeId, dataHash, ringDataHash).hash();
+    }
+    nullifier(utxoHash, nullifierKey) {
+        return nullifierKey.nullifier(checked(utxoHash, 32, "UTXO hash"), this.blinding);
+    }
+}
+/**
+ * A UTXO as the circuit consumes it: its fields and the nullifier public key
+ * that closes its commitment and the nullifier that spending it publishes.
+ *
+ * The nullifier is derived by whoever holds the nullifier secret (see
+ * `ShieldedKeys.derive`) and carried here as a value, so this type never
+ * holds a secret and can cross any boundary, including the wire to a remote
+ * key holder. The secret itself enters only the prover witness.
+ */
+export class ProofInputUtxo {
+    utxo;
+    nullifierPublicKey;
+    #nullifier;
+    /** The tree the UTXO is spent from. */
+    treeId;
+    dataHash;
+    ringDataHash;
+    cacheSlot;
+    /**
+     * The nullifier an address input publishes, which is the reserved address;
+     * absent for state spends and padding. A copy taken at construction, so a
+     * spread of this input keeps it; the SDK revalidates the input itself
+     * wherever it hashes or proves the slot.
+     */
+    addressNullifier;
+    #compact;
+    #address;
+    constructor(input) {
+        if (!(input.utxo instanceof Utxo)) {
+            throw new TransactionError("TRANSACTION_DESERIALIZE", { field: "proofInput" });
+        }
+        if (input.address !== undefined && typeof input.address !== "boolean") {
+            throw new TransactionError("TRANSACTION_DESERIALIZE", { field: "address" });
+        }
+        this.treeId = checkedTreeId(input.treeId ?? DEFAULT_TREE_ID);
+        this.utxo = new Utxo({
+            owner: input.utxo.owner.isZero()
+                ? ShieldedPublicKey.zeroed()
+                : ShieldedPublicKey.fromBytes(input.utxo.owner.toBytes()),
+            asset: input.utxo.asset,
+            ...(input.utxo.mint === undefined ? {} : { mint: input.utxo.mint }),
+            amount: input.utxo.amount,
+            blinding: input.utxo.blinding,
+            data: input.utxo.data,
+            ...(input.utxo.ringProgramId === undefined
+                ? {}
+                : { ringProgramId: input.utxo.ringProgramId }),
+        });
+        this.nullifierPublicKey = copy(checked(input.nullifierPublicKey, 32, "nullifier public key"));
+        this.#nullifier = copy(checked(input.nullifier, 32, "nullifier"));
+        if (input.dataHash) {
+            this.dataHash = checked(input.dataHash, 32, "data hash");
+        }
+        const ringDataHash = normalizeRingDataHash(input.ringDataHash);
+        if (input.address === true && input.ringDataHash !== undefined) {
+            // Normalizing would drop a zero ring data hash, and an address input
+            // must carry none at all, so it is kept for `validateAddress` to refuse.
+            this.ringDataHash = checked(input.ringDataHash, 32, "ring data hash");
+        }
+        else if (ringDataHash !== undefined) {
+            this.ringDataHash = ringDataHash;
+        }
+        this.#address = input.address === true;
+        this.#compact = input.compact === true;
+        if (!this.isAddress() && this.#compact && !this.isDummy()) {
+            throw new TransactionError("TRANSACTION_NONCANONICAL_DUMMY_INPUT", { field: "compact" });
+        }
+        if (!this.isAddress())
+            this.checkCanonicalDummy();
+        if (input.cacheSlot !== undefined) {
+            this.cacheSlot = checkedCacheSlot(input.cacheSlot);
+            if (!this.isAddress() && this.isDummy())
+                throw new TransactionError("TRANSACTION_CACHED_DUMMY_INPUT");
+        }
+        if (this.isAddress()) {
+            this.validateAddress();
+            this.addressNullifier = copy(this.#nullifier);
+        }
+    }
+    /**
+     * Reserves an address scoped to a signing owner, a seed and a tree: the
+     * slot publishes the address as its nullifier with a non-inclusion proof
+     * and spends no state leaf. Only the default confidential transfer proves
+     * it. The owner must be an Ed25519 or PDA key. The seed must be a
+     * canonical BN254 field value, below the field modulus, and should include
+     * the application's program id and the account identifier, so no other
+     * program or account derives the same address. Mirrors Rust
+     * `SppProofInputUtxo::new_address`.
+     */
+    static address(owner, seed, treeId = DEFAULT_TREE_ID) {
+        const utxo = new Utxo({ owner, asset: DUMMY_ASSET, amount: 0n, blinding: seed });
+        const checkedTree = checkedTreeId(treeId);
+        const hash = addressUtxoHash(utxo, checkedTree);
+        return new ProofInputUtxo({
+            utxo,
+            nullifierPublicKey: ZERO_NULLIFIER_PK,
+            nullifier: zeroKeyNullifier(hash, utxo.blinding),
+            treeId: checkedTree,
+            address: true,
+        });
+    }
+    /** Derives the nullifier locally; the key never leaves this call. */
+    static fromKeypair(utxo, keypair, hashes = {}, treeId = DEFAULT_TREE_ID) {
+        const nullifierKey = keypair.nullifierKey();
+        try {
+            return ProofInputUtxo.fromNullifierKey(utxo, nullifierKey, hashes, treeId);
+        }
+        finally {
+            nullifierKey.destroy();
+        }
+    }
+    /** Derives the nullifier locally from a caller-held key, which stays the caller's. */
+    static fromNullifierKey(utxo, nullifierKey, hashes = {}, treeId = DEFAULT_TREE_ID) {
+        const checkedTree = checkedTreeId(treeId);
+        const nullifierPublicKey = nullifierKey.publicKey();
+        const hash = utxo.hash(nullifierPublicKey, checkedTree, hashes.dataHash, hashes.ringDataHash);
+        return new ProofInputUtxo({
+            utxo,
+            nullifierPublicKey,
+            nullifier: nullifierKey.nullifier(hash, utxo.blinding),
+            treeId: checkedTree,
+            ...(hashes.dataHash === undefined ? {} : { dataHash: hashes.dataHash }),
+            ...(hashes.ringDataHash === undefined ? {} : { ringDataHash: hashes.ringDataHash }),
+        });
+    }
+    /** An unused slot, hashed under `treeId` like a real input. */
+    static dummy(blinding = randomBlinding(), treeId = DEFAULT_TREE_ID) {
+        const checkedTree = checkedTreeId(treeId);
+        const utxo = new Utxo({
+            owner: ShieldedPublicKey.zeroed(),
+            asset: DUMMY_ASSET,
+            amount: 0n,
+            blinding: checked(blinding, 32, "dummy blinding"),
+        });
+        return new ProofInputUtxo({
+            utxo,
+            nullifierPublicKey: ZERO_32,
+            nullifier: dummyNullifier(utxo, checkedTree),
+            treeId: checkedTree,
+        });
+    }
+    /**
+     * Compact padding in `treeId`: a dummy over blinding 0 that publishes
+     * nullifier 0, so the instruction leaves it out and SPP creates nothing for
+     * it. The circuit still checks non-inclusion of its derived `nullifier()`,
+     * so it needs a non-inclusion proof like any dummy. It cannot fill input
+     * slot 0. Mirrors Rust `SppProofInputUtxo::compact`.
+     */
+    static compact(treeId = DEFAULT_TREE_ID) {
+        const checkedTree = checkedTreeId(treeId);
+        const utxo = new Utxo({
+            owner: ShieldedPublicKey.zeroed(),
+            asset: DUMMY_ASSET,
+            amount: 0n,
+            blinding: copy(ZERO_32),
+        });
+        return new ProofInputUtxo({
+            utxo,
+            nullifierPublicKey: ZERO_32,
+            nullifier: dummyNullifier(utxo, checkedTree),
+            treeId: checkedTree,
+            compact: true,
+        });
+    }
+    /**
+     * Rebinds a dummy to another tree and recomputes its zero-key nullifier.
+     * A real input's nullifier must be derived by `ShieldedKeys` for that tree.
+     */
+    withTreeId(treeId) {
+        if (!this.isDummy()) {
+            throw new TransactionError("TRANSACTION_INPUT_TREE_MISMATCH");
+        }
+        return this.#compact
+            ? ProofInputUtxo.compact(treeId)
+            : ProofInputUtxo.dummy(this.utxo.blinding, treeId);
+    }
+    isDummy() {
+        return this.utxo.owner.isZero();
+    }
+    isCompact() {
+        return this.#compact;
+    }
+    /** Whether this slot reserves an address rather than spending a UTXO. */
+    isAddress() {
+        return this.#address;
+    }
+    /** Whether the slot needs a state inclusion proof: a real, uncached spend. */
+    requiresInclusion() {
+        return !this.isDummy() && !this.isAddress() && this.cacheSlot === undefined;
+    }
+    /**
+     * Checks an address input's fields and zero-key nullifier before it is
+     * built, hashed or proved. Each failure has its own code. Mirrors Rust
+     * `SppProofInputUtxo::validate_address`.
+     */
+    validateAddress() {
+        this.#addressHash();
+    }
+    /** Validates the address input and returns its commitment. */
+    #addressHash() {
+        if (!this.isAddress())
+            throw new TransactionError("TRANSACTION_NOT_ADDRESS_INPUT");
+        if (this.isCompact())
+            throw new TransactionError("TRANSACTION_ADDRESS_INPUT_COMPACT");
+        if (this.cacheSlot !== undefined)
+            throw new TransactionError("TRANSACTION_ADDRESS_INPUT_CACHED");
+        const field = nonEmptyAddressField(this);
+        if (field !== undefined) {
+            throw new TransactionError("TRANSACTION_ADDRESS_INPUT_NONEMPTY_FIELD", { field });
+        }
+        const hash = addressUtxoHash(this.utxo, this.treeId);
+        if (!equalBytes(this.nullifierPublicKey, ZERO_NULLIFIER_PK)) {
+            throw new TransactionError("TRANSACTION_ADDRESS_INPUT_NULLIFIER_PUBLIC_KEY_MISMATCH");
+        }
+        if (!equalBytes(this.#nullifier, zeroKeyNullifier(hash, this.utxo.blinding))) {
+            throw new TransactionError("TRANSACTION_ADDRESS_INPUT_NULLIFIER_MISMATCH");
+        }
+        return hash;
+    }
+    withCacheSlot(slot) {
+        return new ProofInputUtxo({
+            utxo: this.utxo,
+            nullifierPublicKey: this.nullifierPublicKey,
+            nullifier: this.#nullifier,
+            treeId: this.treeId,
+            ...(this.dataHash === undefined ? {} : { dataHash: this.dataHash }),
+            ...(this.ringDataHash === undefined ? {} : { ringDataHash: this.ringDataHash }),
+            cacheSlot: slot,
+            ...(this.#compact ? { compact: true } : {}),
+            ...(this.#address ? { address: true } : {}),
+        });
+    }
+    /**
+     * A zero owner is not a parseable key, so a zero-owner input can only stand
+     * for an unused slot. Every other field must be zero as well: the circuit
+     * treats the slot as absent, and anything carried here would be committed
+     * under an owner hash no key can reproduce.
+     *
+     * `ringProgramId` is checked for presence rather than for a zero value,
+     * unlike the two hashes: the zero address commits to `pk_field(0)`, a
+     * non-zero field, so it is carried rather than absent.
+     *
+     * The nullifier public key is a zero sentinel, not the public key derived
+     * from a zero secret; dummy slots omit it from the circuit. The nullifier
+     * must be the zero-key derivation for this exact tree-bound dummy commitment.
+     */
+    checkCanonicalDummy() {
+        if (!this.isDummy())
+            return;
+        const field = noncanonicalDummyField(this);
+        if (field !== undefined) {
+            throw new TransactionError("TRANSACTION_NONCANONICAL_DUMMY_INPUT", { field });
+        }
+    }
+    hash() {
+        if (this.isAddress())
+            return this.#addressHash();
+        this.checkCanonicalDummy();
+        const owner = this.isDummy()
+            ? ZERO_32
+            : poseidon([this.utxo.owner.ownerProofInputHash(), this.nullifierPublicKey]);
+        return fullOwnerUtxoHash({
+            owner,
+            asset: this.utxo.asset,
+            amount: this.utxo.amount,
+            blinding: this.utxo.blinding,
+            treeId: this.treeId,
+            ...(this.dataHash === undefined ? {} : { dataHash: this.dataHash }),
+            ...(this.ringDataHash === undefined ? {} : { ringDataHash: this.ringDataHash }),
+            ...(this.utxo.ringProgramId === undefined
+                ? {}
+                : { ringProgramId: this.utxo.ringProgramId }),
+        }, this.isDummy());
+    }
+    nullifier() {
+        return copy(this.#nullifier);
+    }
+    /**
+     * The nullifier the instruction and the public input carry for this slot:
+     * 0 for compact padding, the derived `nullifier()` otherwise. Mirrors Rust
+     * `published_nullifier`.
+     */
+    publishedNullifier() {
+        return this.#compact ? copy(ZERO_32) : copy(this.#nullifier);
+    }
+}
+function checkedCacheSlot(slot) {
+    if (!Number.isInteger(slot) || slot < 0 || slot >= CACHE_CAPACITY) {
+        throw new TransactionError("TRANSACTION_CACHE_SLOT_OUT_OF_RANGE", { slot });
+    }
+    return slot;
+}
+/** A dummy slot's nullifier: the zero-key derivation over its tree-bound commitment. */
+function dummyNullifier(utxo, treeId) {
+    const hash = fullOwnerUtxoHash({
+        owner: ZERO_32,
+        asset: utxo.asset,
+        amount: utxo.amount,
+        blinding: utxo.blinding,
+        treeId: checkedTreeId(treeId),
+    }, true);
+    return zeroKeyNullifier(hash, utxo.blinding);
+}
+/**
+ * The address domain commits to no asset, amount, payload or ring, only to a
+ * signing owner under the zero nullifier key and the seed in the blinding.
+ */
+function addressUtxoHash(utxo, treeId) {
+    if (utxo.owner.isZero())
+        throw new TransactionError("TRANSACTION_ADDRESS_INPUT_ZERO_OWNER");
+    if (!isCanonicalField(utxo.blinding)) {
+        throw new TransactionError("TRANSACTION_ADDRESS_INPUT_NONCANONICAL_SEED");
+    }
+    return commitmentPoseidon([
+        rightAlign(Uint8Array.of(ADDRESS_DOMAIN)),
+        treeIdField(checkedTreeId(treeId)),
+        ZERO_32,
+        ZERO_32,
+        ZERO_32,
+        commitmentPoseidon([ZERO_32, ZERO_32]),
+        commitmentPoseidon([
+            poseidon([utxo.owner.ownerProofInputHash(), ZERO_NULLIFIER_PK]),
+            utxo.blinding,
+        ]),
+    ]);
+}
+/** The first field an address input carries that its commitment cannot hold. */
+function nonEmptyAddressField(input) {
+    if (input.utxo.asset !== DUMMY_ASSET)
+        return "asset";
+    if (input.utxo.amount !== 0n)
+        return "amount";
+    if (!input.utxo.data.isEmpty())
+        return "data";
+    if (input.utxo.ringProgramId !== undefined)
+        return "ring_program_id";
+    if (input.dataHash !== undefined)
+        return "data_hash";
+    if (input.ringDataHash !== undefined)
+        return "ring_data_hash";
+    return undefined;
+}
+const DUMMY_ASSET = address("11111111111111111111111111111111");
+/**
+ * What the commitment folds in. An absent hash and an explicit zero reach
+ * `commitmentFields` as the same field, so a rule reading presence rather than
+ * this one tells apart two inputs the commitment cannot. `dataHash` is stored
+ * as given, so both spellings are reachable.
+ */
+function committedHash(hash) {
+    return hash ?? ZERO_32;
+}
+function noncanonicalDummyField(input) {
+    if (input.utxo.asset !== DUMMY_ASSET)
+        return "asset";
+    if (input.utxo.amount !== 0n)
+        return "amount";
+    if (!input.utxo.data.isEmpty())
+        return "data";
+    if (input.utxo.ringProgramId !== undefined)
+        return "ring_program_id";
+    if (!isZero(committedHash(input.dataHash)))
+        return "data_hash";
+    if (!isZero(committedHash(input.ringDataHash)))
+        return "ring_data_hash";
+    if (!isZero(input.nullifierPublicKey))
+        return "nullifier_public_key";
+    if (!equalBytes(input.nullifier(), dummyNullifier(input.utxo, input.treeId)))
+        return "nullifier";
+    return undefined;
+}
+const DATA_RECORD_ORDER = Object.freeze({
+    ringData: 0,
+    utxoData: 1,
+    memo: 2,
+});
+/** One record per kind, kept in the canonical order `Data.validate` requires. */
+function withDataRecord(data, record) {
+    return new Data([...data.records().filter((existing) => existing.kind !== record.kind), record].sort((left, right) => DATA_RECORD_ORDER[left.kind] - DATA_RECORD_ORDER[right.kind]));
+}
+export function createProofOutput(input) {
+    if (input.mint !== undefined)
+        Mint.checked(input.mint, input.asset);
+    const blinding = checked(input.blinding ?? randomBlinding(), 32, "output blinding");
+    const amount = checkU64(input.amount, "output amount");
+    if (input.cacheSlot !== undefined) {
+        checkedCacheSlot(input.cacheSlot);
+        if (input.ownerAddress === undefined) {
+            throw new TransactionError("TRANSACTION_CACHED_DUMMY_OUTPUT");
+        }
+    }
+    const data = new Data((input.data ?? new Data()).records());
+    const { ringDataHash: suppliedRingDataHash, ...rest } = input;
+    const ringDataHash = normalizeRingDataHash(suppliedRingDataHash);
+    const init = {
+        ...rest,
+        amount,
+        blinding,
+        data,
+        ...(ringDataHash === undefined ? {} : { ringDataHash }),
+    };
+    const ownerHash = () => input.ownerAddress ? input.ownerAddress.ownerHash() : copy(ZERO_32);
+    return Object.freeze({
+        ...init,
+        amount,
+        blinding,
+        data,
+        ownerHash,
+        hash(outputTreeId) {
+            if (input.compact === true && input.ownerAddress === undefined)
+                return copy(ZERO_32);
+            return fullOwnerUtxoHash({
+                owner: ownerHash(),
+                asset: input.asset,
+                amount,
+                blinding,
+                treeId: checkedTreeId(outputTreeId),
+                ...(input.dataHash === undefined ? {} : { dataHash: input.dataHash }),
+                ...(ringDataHash === undefined ? {} : { ringDataHash }),
+                ...(input.ringProgramId === undefined ? {} : { ringProgramId: input.ringProgramId }),
+            }, input.ownerAddress === undefined);
+        },
+        isDummy() {
+            return input.ownerAddress === undefined;
+        },
+        isCompact() {
+            return input.compact === true && input.ownerAddress === undefined;
+        },
+        withUtxoData(utxoData, dataHash) {
+            return createProofOutput({
+                ...init,
+                dataHash,
+                data: withDataRecord(data, { kind: "utxoData", bytes: utxoData }),
+            });
+        },
+        withMemo(memo) {
+            return createProofOutput({
+                ...init,
+                data: withDataRecord(data, { kind: "memo", bytes: memo }),
+            });
+        },
+        withRingProgramId(ringProgramId) {
+            return createProofOutput({ ...init, ringProgramId });
+        },
+        withCacheSlot(slot) {
+            return createProofOutput({ ...init, cacheSlot: slot });
+        },
+    });
+}

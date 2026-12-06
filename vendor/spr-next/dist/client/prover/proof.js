@@ -1,0 +1,221 @@
+import { bn254 } from "@noble/curves/bn254.js";
+import { bytesToBigInt } from "../../interface/bytes.js";
+import { wireDecoder } from "../../interface/decode.js";
+import { ClientError } from "../error.js";
+import { bigintToBytes, checkedBytes } from "../internal.js";
+const BN254_BASE_MODULUS = 21888242871839275222246405745257275088696311157297823662689037894645226208583n;
+export function compressProof(proof) {
+    const a = compressG1(checkedBytes(proof.a, 64, "proof.a"), "proof.a");
+    const b = validG2(checkedBytes(proof.b, 128, "proof.b"));
+    const c = compressG1(checkedBytes(proof.c, 64, "proof.c"), "proof.c");
+    if (proof.commitment === undefined || proof.commitmentPok === undefined) {
+        return compressedProof({ a, b, c });
+    }
+    return compressedProof({
+        a,
+        b,
+        c,
+        commitment: compressG1(checkedBytes(proof.commitment, 64, "proof.commitment"), "proof.commitment"),
+        commitmentPok: compressG1(checkedBytes(proof.commitmentPok, 64, "proof.commitmentPok"), "proof.commitmentPok"),
+    });
+}
+export function compressedProof(input) {
+    const a = checkedBytes(input.a, 32, "proof.a");
+    const b = checkedBytes(input.b, 128, "proof.b");
+    const c = checkedBytes(input.c, 32, "proof.c");
+    const commitment = input.commitment === undefined
+        ? undefined
+        : checkedBytes(input.commitment, 32, "proof.commitment");
+    const commitmentPok = input.commitmentPok === undefined
+        ? undefined
+        : checkedBytes(input.commitmentPok, 32, "proof.commitmentPok");
+    return Object.freeze({
+        a,
+        b,
+        c,
+        ...(commitment === undefined ? {} : { commitment }),
+        ...(commitmentPok === undefined ? {} : { commitmentPok }),
+        toTransactProof() {
+            return Object.freeze({
+                a: new Uint8Array(a),
+                b: new Uint8Array(b),
+                c: new Uint8Array(c),
+            });
+        },
+    });
+}
+function isRecord(value) {
+    return typeof value === "object" && value !== null;
+}
+export function parseProof(value) {
+    // Rust unwraps before it validates: `proof_from_value` reads `proof` off
+    // whatever it was handed, falling back to the whole value, and only then
+    // separates a proof the server declined to send from one it sent badly. A null
+    // is `ProverServer`; anything with bytes in it can still be `ProofParse`.
+    // Validating the envelope first turned an absent proof into a malformed one.
+    const proofValue = isRecord(value) && Object.hasOwn(value, "proof") ? value["proof"] : value;
+    if (proofValue === null) {
+        throw new ClientError("CLIENT_PROVER_SERVER", { details: { reason: "null proof" } });
+    }
+    const proof = asObject(proofValue, "$.proof");
+    const aRaw = parseG1(proof["ar"], "$.proof.ar");
+    const a = new Uint8Array(aRaw);
+    const y = bytesToBigInt(a.subarray(32));
+    a.set(bigintToBytes(y === 0n ? 0n : BN254_BASE_MODULUS - y, "$.proof.ar"), 32);
+    const b = parseG2(proof["bs"], "$.proof.bs");
+    const c = parseG1(proof["krs"], "$.proof.krs");
+    if (!present(proof["proofCommitment"]) && !present(proof["proofCommitmentPok"])) {
+        return Object.freeze({ a: a, b, c });
+    }
+    return Object.freeze({
+        a: a,
+        b,
+        c,
+        commitment: parseG1(proof["proofCommitment"], "$.proof.proofCommitment"),
+        commitmentPok: parseG1(proof["proofCommitmentPok"], "$.proof.proofCommitmentPok"),
+    });
+}
+/**
+ * `parseProof`, after checking the proving key the prover reports it used
+ * against `key`, in the order Rust `proof_from_value` checks: a null proof is
+ * the server's, then the reported key, then the proof bytes. A missing or
+ * foreign key fails closed, before any transaction is built.
+ */
+export function parseCheckedProof(value, key) {
+    const proofValue = isRecord(value) && Object.hasOwn(value, "proof") ? value["proof"] : value;
+    if (proofValue !== null) {
+        const reported = isRecord(proofValue) && Object.hasOwn(proofValue, "provingKeySha256")
+            ? proofValue["provingKeySha256"]
+            : undefined;
+        if (reported === undefined) {
+            throw new ClientError("CLIENT_PROVING_KEY_MISSING", { details: { keyName: key.name } });
+        }
+        if (typeof reported !== "string" || !SHA256_HEX.test(reported)) {
+            invalid("$.proof.provingKeySha256");
+        }
+        if (reported !== key.sha256) {
+            throw new ClientError("CLIENT_PROVING_KEY_MISMATCH", {
+                details: { keyName: key.name, expectedSha256: key.sha256, reportedSha256: reported },
+            });
+        }
+    }
+    return parseProof(value);
+}
+const SHA256_HEX = /^[0-9a-f]{64}$/u;
+function compressG1(point, name) {
+    const x = bytesToBigInt(point.subarray(0, 32));
+    const y = bytesToBigInt(point.subarray(32));
+    if (x === 0n && y === 0n)
+        return new Uint8Array(32);
+    validateG1(x, y, name);
+    const result = bigintToBytes(x, name);
+    if (isLargest(y))
+        result[0] = (result[0] ?? 0) | 0x80;
+    return result;
+}
+/// Solana's big-endian G2 encoding stores each Fq2 value as c1 || c0: the
+/// four 32-byte coordinates are `x1 || x0 || y1 || y0`. Returns them in that
+/// order after checking the point is on the curve, or all zeros for the
+/// identity placeholder of a dummy proof.
+function g2Coordinates(point) {
+    const values = [0, 32, 64, 96].map((offset) => bytesToBigInt(point.subarray(offset, offset + 32)));
+    const [x1, x0, y1, y0] = values;
+    if (x0 === undefined || x1 === undefined || y0 === undefined || y1 === undefined) {
+        throw new ClientError("CLIENT_PROOF_POINT", { details: { field: "proof.b" } });
+    }
+    if (values.some((value) => value >= BN254_BASE_MODULUS)) {
+        throw new ClientError("CLIENT_PROOF_POINT", { details: { field: "proof.b" } });
+    }
+    if (values.every((value) => value === 0n))
+        return [x1, x0, y1, y0];
+    // Noble names the components in field order, so swap each pair while
+    // validating; the encoded bytes keep the c1 || c0 order.
+    try {
+        bn254.G2.Point.fromAffine({
+            x: { c0: x0, c1: x1 },
+            y: { c0: y0, c1: y1 },
+        }).assertValidity();
+    }
+    catch {
+        throw new ClientError("CLIENT_PROOF_POINT", { details: { field: "proof.b" } });
+    }
+    return [x1, x0, y1, y0];
+}
+function validG2(point) {
+    g2Coordinates(point);
+    return new Uint8Array(point);
+}
+export function compressG2(point) {
+    const [, , y1, y0] = g2Coordinates(point);
+    const result = new Uint8Array(point.subarray(0, 64));
+    if (y1 === 0n && y0 === 0n)
+        return result;
+    if (isLargest(y1) || (y1 === 0n && isLargest(y0))) {
+        result[0] = (result[0] ?? 0) | 0x80;
+    }
+    return result;
+}
+function validateG1(x, y, name) {
+    if (x >= BN254_BASE_MODULUS ||
+        y >= BN254_BASE_MODULUS ||
+        (y * y - ((x * x) % BN254_BASE_MODULUS) * x - 3n) % BN254_BASE_MODULUS !== 0n) {
+        throw new ClientError("CLIENT_PROOF_POINT", { details: { field: name } });
+    }
+}
+function isLargest(value) {
+    return value > (BN254_BASE_MODULUS - 1n) / 2n;
+}
+function parseG1(value, path) {
+    const coordinates = asArray(value, path);
+    if (coordinates.length !== 2)
+        invalid(path);
+    const x = parseCoordinate(coordinates[0], `${path}[0]`);
+    const y = parseCoordinate(coordinates[1], `${path}[1]`);
+    if (x !== 0n || y !== 0n)
+        validateG1(x, y, path);
+    const result = new Uint8Array(64);
+    result.set(bigintToBytes(x, path));
+    result.set(bigintToBytes(y, path), 32);
+    return result;
+}
+function parseG2(value, path) {
+    const rows = asArray(value, path);
+    if (rows.length !== 2)
+        invalid(path);
+    const coordinates = rows.flatMap((row, rowIndex) => {
+        const values = asArray(row, `${path}[${String(rowIndex)}]`);
+        if (values.length !== 2)
+            invalid(`${path}[${String(rowIndex)}]`);
+        return values.map((item, index) => parseCoordinate(item, `${path}[${String(rowIndex)}][${String(index)}]`));
+    });
+    const result = new Uint8Array(128);
+    coordinates.forEach((coordinate, index) => {
+        result.set(bigintToBytes(coordinate, path), index * 32);
+    });
+    return result;
+}
+/// The prover writes every coordinate as `0x%064x`, but the Rust parser reads
+/// it through `BigInt::from_str_radix(trim_start_matches("0x"), 16)`, which
+/// takes the same digits with the prefix left off. Accept both so a producer
+/// the Rust client handles is not rejected here; the digits are always read as
+/// hexadecimal, prefix or not, exactly as Rust reads them.
+function parseCoordinate(value, path) {
+    if (typeof value !== "string")
+        invalid(path);
+    const digits = /^0[xX]/u.test(value) ? value.slice(2) : value;
+    if (!/^[0-9a-fA-F]+$/u.test(digits))
+        invalid(path);
+    const result = BigInt(`0x${digits}`);
+    if (result >= BN254_BASE_MODULUS)
+        invalid(path);
+    return result;
+}
+/// Rust reads both commitment fields as `#[serde(default)] Vec<String>`, an explicit `[]` is absent.
+function present(value) {
+    return value !== undefined && !(Array.isArray(value) && value.length === 0);
+}
+const invalidResponse = (path) => new ClientError("CLIENT_PROOF_PARSE", { details: { path } });
+const { record: asObject, list: asArray } = wireDecoder(invalidResponse);
+function invalid(path) {
+    throw invalidResponse(path);
+}

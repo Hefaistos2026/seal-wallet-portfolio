@@ -1,0 +1,920 @@
+import { equalBytes, bytesKey } from "../../interface/bytes.js";
+import { mergePaddedInputCount } from "../../interface/constants.js";
+import {} from "../../keypair/public-key.js";
+import { X25519PublicKey, isSmallOrder } from "../../keypair/x25519.js";
+import { initializePoseidon } from "../../hasher/index.js";
+import { DEFAULT_TREE_ID } from "../../interface/tree-slot.js";
+import { TransactionError } from "../error.js";
+import { copy, decodeAddress } from "../internal.js";
+import { SENDER_SLOT_COUNT } from "../instructions/transact.js";
+import { EncryptedScheme, confidentialUtxo, decodePlaintextTransfer, decodeProofless, decodeSplitBundle, decodeConfidential, decryptConfidentialAsSender, prooflessUtxo, plaintextTransferUtxos, readOutputData, readOutputFrame, splitBundleUtxos, splitEmbeddedKey, } from "../serialization/codecs.js";
+import { decryptMergeOutput, readMergeOutputBody } from "../serialization/merge.js";
+import { Utxo } from "../utxo.js";
+import { KeyMemo } from "./key-memo.js";
+import { LocalShieldedKeys, checkKeysIdentity, checkViewingPublicKeys, } from "./keys.js";
+import { SOL_MINT } from "../asset.js";
+import { SENDER_HISTORY_ROW_BASE, newViewingKeyEntry, Wallet, } from "./state.js";
+const U64_MAX = 0xffffffffffffffffn;
+/**
+ * The tree id synced UTXOs are hashed under. A UTXO that lives in another tree
+ * fails the recompute-and-compare against the indexed leaf and is never
+ * stored, so a wrong id cannot admit a foreign commitment.
+ *
+ * TODO(tree-id): resolve the tree id from the tree account.
+ */
+const SYNC_TREE_ID = DEFAULT_TREE_ID;
+/** The nullifier every seed-disclosing bundle of `tx` derives its blindings from. */
+function firstNullifierOf(tx) {
+    const firstNullifier = tx.nullifiers[0];
+    if (firstNullifier === undefined)
+        throw new TransactionError("TRANSACTION_NO_INPUTS");
+    return firstNullifier;
+}
+/**
+ * Rounds a decode pass can need: one for the ciphertexts, one for the
+ * nullifiers over their plaintexts, the merge derivations and the nullifiers of
+ * the merge outputs (every merge site asks in the same rounds, so this is an
+ * upper bound), and the final pass with every answer in hand. A resolved round
+ * answers every request or throws, so a pass past this bound is a memo that is
+ * not caching, not a deeper wallet.
+ */
+function maxKeyRounds(mergeSites) {
+    return 3 + 2 * mergeSites;
+}
+function pushInto(into, tag, value) {
+    const existing = into.get(tag);
+    if (existing === undefined)
+        into.set(tag, [value]);
+    else
+        existing.push(value);
+}
+function buildTagIndex(transactions) {
+    const senderSites = new Map();
+    const recipientSites = new Map();
+    const mergeSites = [];
+    let unparsedTransactions = 0;
+    for (const [transaction, tx] of transactions.entries()) {
+        let classified = false;
+        if (!tx.proofless && tx.txViewingPublicKey === undefined && tx.salt === undefined) {
+            for (const slotIndex of tx.outputSlots.keys()) {
+                mergeSites.push({ transaction, slot: slotIndex });
+                classified = true;
+            }
+            if (!classified)
+                unparsedTransactions++;
+            continue;
+        }
+        for (const [index, slot] of tx.outputSlots.entries()) {
+            let scheme;
+            try {
+                scheme = readOutputData(slot.payload).scheme;
+            }
+            catch {
+                continue;
+            }
+            const tag = bytesKey(slot.viewTag);
+            if (scheme === EncryptedScheme.split) {
+                pushInto(senderSites, tag, transaction);
+            }
+            else {
+                pushInto(recipientSites, tag, { transaction, slot: index });
+            }
+            classified = true;
+        }
+        if (!classified)
+            unparsedTransactions++;
+    }
+    return { senderSites, recipientSites, mergeSites, unparsedTransactions };
+}
+/** Every other scheme byte, known or not, belongs to a custom ring. */
+const WALLET_SCHEMES = new Set([
+    EncryptedScheme.proofless,
+    EncryptedScheme.confidential,
+    EncryptedScheme.ringConfidential,
+    EncryptedScheme.split,
+    EncryptedScheme.merge,
+    EncryptedScheme.plaintextTransfer,
+]);
+/** A custom ring records the history of its anonymous and deposit transactions. */
+function carriesReservedScheme(tx) {
+    return tx.outputSlots.some((slot) => {
+        try {
+            return !WALLET_SCHEMES.has(readOutputFrame(slot.payload).schemeByte);
+        }
+        catch {
+            return false;
+        }
+    });
+}
+function compareBigints(left, right) {
+    return left < right ? -1 : left > right ? 1 : 0;
+}
+/** Addresses order by their 32 bytes, which base58 text does not preserve. */
+function compareAssets(left, right) {
+    const leftBytes = bytesKey(decodeAddress(left));
+    const rightBytes = bytesKey(decodeAddress(right));
+    return leftBytes < rightBytes ? -1 : leftBytes > rightBytes ? 1 : 0;
+}
+/** Retain every viewing key the wallet has held. */
+function ensureViewingKeyEntries(history, viewingPublicKeys) {
+    const known = new Set(history.map((entry) => bytesKey(entry.viewingPublicKey.toBytes())));
+    const entries = [...history];
+    for (const key of viewingPublicKeys) {
+        const id = bytesKey(key.toBytes());
+        if (known.has(id))
+            continue;
+        known.add(id);
+        entries.push(newViewingKeyEntry(key, 0n));
+    }
+    return entries;
+}
+/** Whether the kept outputs account for every asset the transaction spent. */
+function covered(spent, kept) {
+    if (spent.size === 0)
+        return false;
+    const byAsset = amountsByAsset(kept);
+    return [...spent].every(([asset, amount]) => (byAsset.get(asset) ?? 0n) >= amount);
+}
+function sameAmounts(spent, kept) {
+    if (spent.size === 0)
+        return false;
+    const byAsset = amountsByAsset(kept);
+    return (byAsset.size === spent.size &&
+        [...spent].every(([asset, amount]) => byAsset.get(asset) === amount));
+}
+function amountsByAsset(utxos) {
+    const byAsset = new Map();
+    for (const utxo of utxos)
+        byAsset.set(utxo.asset, (byAsset.get(utxo.asset) ?? 0n) + utxo.amount);
+    return byAsset;
+}
+function historyId(tx, index) {
+    return { signature: tx.txSignature, slot: tx.slot, index };
+}
+/**
+ * A row's identity is its transaction and index: a received or merged output
+ * by leaf index, a sender-side aggregate by its asset row. Recording the same
+ * identity again replaces the row, so a transaction seen with a fuller view of
+ * the wallet (its change now known, its spend now netted) does not leave the
+ * earlier row beside the corrected one.
+ */
+function rowKey(row) {
+    return `${row.id.signature}|${row.id.slot}|${row.id.index}`;
+}
+/**
+ * The UTXOs and history rows one sync produces, accumulated across every
+ * viewing key the wallet's keys hold. This is the counterpart of Rust
+ * `SyncCtx`: it owns the staged wallet contents so a rejection leaves the
+ * wallet untouched, and it carries the report counters each decode step
+ * advances.
+ */
+class SyncPass {
+    #owner;
+    #nullifierPublicKey;
+    /** The keys the wallet holds, current first; the pass opens under each. */
+    #viewingPublicKeys;
+    #keys;
+    /**
+     * Every viewing key this wallet has held, current and rotated-out, as hex
+     * ids. A transfer addressed to a retired key is still addressed to this
+     * wallet, so self-recognition must not narrow to the current key.
+     */
+    #selfViewingPublicKeys;
+    #assets;
+    #transactions;
+    #utxos;
+    #rows;
+    #rowIndexes;
+    #outputHashes;
+    #processedSlots = new Set();
+    #processedOutbound = new Set();
+    #unknownAssetsBySite = new Map();
+    storedUtxos = 0;
+    undecryptableCandidates = 0;
+    constructor(input) {
+        this.#owner = input.identity.signingPublicKey;
+        this.#nullifierPublicKey = input.identity.nullifierPublicKey;
+        this.#viewingPublicKeys = input.viewingPublicKeys;
+        this.#keys = input.keys;
+        this.#selfViewingPublicKeys = new Set(input.selfViewingPublicKeys.map((key) => bytesKey(key.toBytes())));
+        this.#assets = input.assets;
+        this.#transactions = input.transactions;
+        this.#utxos = [...input.utxos];
+        this.#rows = [];
+        this.#rowIndexes = new Map();
+        for (const row of input.rows)
+            this.#record(row);
+        this.#outputHashes = new Set(this.#utxos.map((entry) => bytesKey(entry.outputContext.hash)));
+    }
+    utxos() {
+        return this.#utxos;
+    }
+    rows() {
+        return this.#rows;
+    }
+    unknownAssetIds() {
+        const ids = new Set();
+        for (const candidate of this.#unknownAssetsBySite.values()) {
+            for (const id of candidate.ids)
+                ids.add(id);
+        }
+        return [...ids].sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
+    }
+    unknownAssetFields() {
+        const fields = new Map();
+        for (const candidate of this.#unknownAssetsBySite.values()) {
+            for (const [key, field] of candidate.fields)
+                fields.set(key, field);
+        }
+        return [...fields.values()]
+            .map((field) => new Uint8Array(field))
+            .sort((left, right) => {
+            const leftKey = bytesKey(left);
+            const rightKey = bytesKey(right);
+            return leftKey < rightKey ? -1 : leftKey > rightKey ? 1 : 0;
+        });
+    }
+    /**
+     * `pending` means the nullifier is not derived yet; the memo has recorded
+     * the request and the next round stores the UTXO. Nothing is counted for a
+     * pending slot, so the final round's report is the one a single pass over
+     * in-process keys would produce.
+     */
+    #store(utxo, outputContext, dataHash, ringDataHash) {
+        if (!equalBytes(utxo.owner.toBytes(), this.#owner.toBytes()))
+            return "skipped";
+        const outputId = bytesKey(outputContext.hash);
+        if (this.#outputHashes.has(outputId))
+            return "skipped";
+        const nullifier = this.#keys.derive({
+            kind: "nullifier",
+            utxoHash: outputContext.hash,
+            blinding: utxo.blinding,
+        });
+        if (nullifier === undefined)
+            return "pending";
+        this.#utxos.push(Object.freeze({
+            utxo,
+            outputContext: Object.freeze({
+                hash: copy(outputContext.hash),
+                tree: outputContext.tree,
+                leafIndex: outputContext.leafIndex,
+            }),
+            nullifier,
+            ...(dataHash === undefined ? {} : { dataHash }),
+            ...(ringDataHash === undefined ? {} : { ringDataHash }),
+            spent: false,
+        }));
+        this.#outputHashes.add(outputId);
+        this.storedUtxos++;
+        return "stored";
+    }
+    /**
+     * Store a UTXO whose slot is not known in advance. Find the slot whose
+     * committed leaf its hash reproduces. The sender-side bundles carry their
+     * change this way: one bundle describes several outputs spread across the
+     * transaction.
+     */
+    #storeInTx(utxo, tx) {
+        const hash = utxo.hash(this.#nullifierPublicKey, SYNC_TREE_ID);
+        const slot = tx.outputSlots.find((candidate) => equalBytes(candidate.outputContext.hash, hash));
+        if (slot === undefined) {
+            this.undecryptableCandidates++;
+            return;
+        }
+        this.#store(utxo, slot.outputContext, undefined, undefined);
+    }
+    /** Verify each 1:1 recipient UTXO against the committed leaf and store it. */
+    #storeRecipientUtxos(utxos, outputContext, dataHash, ringDataHash) {
+        let stored = false;
+        for (const utxo of utxos) {
+            if (!equalBytes(utxo.hash(this.#nullifierPublicKey, SYNC_TREE_ID, dataHash, ringDataHash), outputContext.hash)) {
+                this.undecryptableCandidates++;
+                continue;
+            }
+            if (this.#store(utxo, outputContext, dataHash, ringDataHash) !== "pending")
+                stored = true;
+        }
+        return stored;
+    }
+    #record(row) {
+        const key = rowKey(row);
+        const snapshot = Object.freeze({ ...row, id: Object.freeze({ ...row.id }) });
+        const existing = this.#rowIndexes.get(key);
+        if (existing === undefined) {
+            this.#rowIndexes.set(key, this.#rows.length);
+            this.#rows.push(snapshot);
+        }
+        else {
+            this.#rows[existing] = snapshot;
+        }
+    }
+    /**
+     * Record a candidate that failed to become UTXOs. When the failure was an
+     * unknown asset id, remember the id so the client sync layer can backfill the
+     * registry and retry; that is the single seam where a stale registry surfaces
+     * during decode.
+     */
+    #recordUndecryptable(error, siteKey) {
+        if (error instanceof TransactionError) {
+            let candidate = this.#unknownAssetsBySite.get(siteKey);
+            const assetCandidate = () => {
+                if (candidate !== undefined)
+                    return candidate;
+                candidate = { ids: new Set(), fields: new Map() };
+                this.#unknownAssetsBySite.set(siteKey, candidate);
+                return candidate;
+            };
+            if (error.code === "TRANSACTION_UNKNOWN_ASSET") {
+                const assetId = error.details?.["assetId"];
+                if (typeof assetId === "string" && /^\d+$/u.test(assetId)) {
+                    assetCandidate().ids.add(BigInt(assetId));
+                }
+            }
+            else if (error.code === "TRANSACTION_UNKNOWN_ASSET_FIELD") {
+                const value = error.details?.["assetField"];
+                if (Array.isArray(value) &&
+                    value.length === 32 &&
+                    value.every((byte) => Number.isInteger(byte) && byte >= 0 && byte <= 255)) {
+                    const field = new Uint8Array(value);
+                    assetCandidate().fields.set(bytesKey(field), field);
+                }
+            }
+        }
+        this.undecryptableCandidates++;
+    }
+    #resolveAssetCandidate(siteKey) {
+        this.#unknownAssetsBySite.delete(siteKey);
+    }
+    #spentAmounts(nullifiers) {
+        const spent = new Set(nullifiers.map(bytesKey));
+        const byAsset = new Map();
+        for (const entry of this.#utxos) {
+            if (!spent.has(bytesKey(entry.nullifier)))
+                continue;
+            const total = (byAsset.get(entry.utxo.asset) ?? 0n) + entry.utxo.amount;
+            if (total > U64_MAX)
+                throw new TransactionError("TRANSACTION_WALLET_BALANCE_OVERFLOW");
+            byAsset.set(entry.utxo.asset, total);
+        }
+        return byAsset;
+    }
+    #spentEntries(nullifiers) {
+        const spent = new Set(nullifiers.map(bytesKey));
+        return this.#utxos.filter((entry) => spent.has(bytesKey(entry.nullifier)));
+    }
+    #recordReceived(tx, slotIndex, utxo) {
+        this.#record({
+            id: historyId(tx, tx.outputSlots[slotIndex]?.outputContext.leafIndex ?? BigInt(slotIndex)),
+            kind: "privateTransfer",
+            direction: "inbound",
+            status: "confirmed",
+            asset: utxo.asset,
+            amount: utxo.amount,
+        });
+    }
+    #recordDeposit(tx, outputContext, utxo) {
+        this.#record({
+            id: historyId(tx, outputContext.leafIndex),
+            kind: "deposit",
+            direction: "inbound",
+            status: "confirmed",
+            asset: utxo.asset,
+            amount: utxo.amount,
+        });
+    }
+    /**
+     * A transfer whose every real recipient is this wallet moved nothing out, so
+     * it is a self transfer on any rail. An empty recipient set stays outbound:
+     * that is a public withdrawal, and the value did leave.
+     */
+    #transferDirection(recipients) {
+        return recipients.length > 0 && recipients.every((recipient) => this.#isSelf(recipient))
+            ? "selfTransfer"
+            : "outbound";
+    }
+    #isSelf(viewingPublicKey) {
+        return this.#selfViewingPublicKeys.has(bytesKey(viewingPublicKey.toBytes()));
+    }
+    /**
+     * One row per asset the transaction moved out, netted down by the change it
+     * paid back to this wallet. A row whose net is zero is dropped but still
+     * consumes its row index, so the surviving rows keep the indices they had.
+     */
+    #recordOutboundTransfer(tx, spent, change, kind, counterparty, direction) {
+        const byAsset = new Map(spent);
+        for (const utxo of change) {
+            const total = byAsset.get(utxo.asset);
+            if (total === undefined)
+                continue;
+            byAsset.set(utxo.asset, total > utxo.amount ? total - utxo.amount : 0n);
+        }
+        [...byAsset]
+            .sort(([left], [right]) => compareAssets(left, right))
+            .forEach(([asset, amount], row) => {
+            if (amount === 0n)
+                return;
+            this.#record({
+                id: historyId(tx, SENDER_HISTORY_ROW_BASE + BigInt(row)),
+                kind,
+                direction,
+                status: "confirmed",
+                asset,
+                amount,
+                ...(counterparty === undefined ? {} : { counterpartyViewingPublicKey: counterparty }),
+            });
+        });
+    }
+    /** A split pays nobody, so every asset it spent stays with the wallet. */
+    #recordSplit(tx, spent) {
+        [...spent]
+            .sort(([left], [right]) => compareAssets(left, right))
+            .forEach(([asset, amount], row) => {
+            if (amount === 0n)
+                return;
+            this.#record({
+                id: historyId(tx, SENDER_HISTORY_ROW_BASE + BigInt(row)),
+                kind: "split",
+                direction: "selfTransfer",
+                status: "confirmed",
+                asset,
+                amount,
+            });
+        });
+    }
+    #recordMerge(tx, outputContext, utxo) {
+        this.#record({
+            id: historyId(tx, outputContext.leafIndex),
+            kind: "merge",
+            direction: "selfTransfer",
+            status: "confirmed",
+            asset: utxo.asset,
+            amount: utxo.amount,
+        });
+    }
+    /**
+     * Whether `viewingPublicKey` is the key that authored `tx`: the transaction
+     * viewing key derived from the first nullifier reproduces the published one
+     * only for the spending wallet.
+     */
+    #authored(tx, viewingPublicKey) {
+        const published = tx.txViewingPublicKey;
+        const firstNullifier = tx.nullifiers[0];
+        if (published === undefined || firstNullifier === undefined)
+            return false;
+        const txKey = this.#keys.transactionKey({ viewingPublicKey, firstNullifier });
+        return txKey !== undefined && equalBytes(txKey.publicKey().toBytes(), published.toBytes());
+    }
+    /** The embedded viewing key and committed UTXO identify change. */
+    recordConfidentialSend(tx, index, viewingPublicKey) {
+        const firstNullifier = tx.nullifiers[0];
+        const salt = tx.salt;
+        if (tx.txViewingPublicKey === undefined || firstNullifier === undefined || salt === undefined) {
+            return;
+        }
+        const txKey = this.#keys.transactionKey({ viewingPublicKey, firstNullifier });
+        if (txKey === undefined)
+            return;
+        if (!equalBytes(txKey.publicKey().toBytes(), tx.txViewingPublicKey.toBytes()))
+            return;
+        if (this.#processedOutbound.has(index))
+            return;
+        if (carriesReservedScheme(tx))
+            return;
+        this.#processedOutbound.add(index);
+        this.#decodeOutboundSlots(tx, txKey, salt);
+    }
+    #decodeOutboundSlots(tx, txKey, salt) {
+        const change = [];
+        const recipients = [];
+        tx.outputSlots.forEach((slot, position) => {
+            try {
+                const frame = readOutputData(slot.payload);
+                if (frame.encoding !== "encrypted" ||
+                    (frame.scheme !== EncryptedScheme.confidential &&
+                        frame.scheme !== EncryptedScheme.ringConfidential)) {
+                    return;
+                }
+                const plaintext = decryptConfidentialAsSender(txKey, frame.body, salt, position);
+                const recipientKey = X25519PublicKey.fromBytes(frame.body.slice(0, 33));
+                if (position < SENDER_SLOT_COUNT) {
+                    const candidate = confidentialUtxo(plaintext, this.#owner, this.#assets);
+                    if (this.#isSelf(recipientKey) &&
+                        (position === 0 ||
+                            (candidate.asset === SOL_MINT &&
+                                change.length === 1 &&
+                                change[0]?.asset !== SOL_MINT)) &&
+                        equalBytes(candidate.hash(this.#nullifierPublicKey, SYNC_TREE_ID), slot.outputContext.hash)) {
+                        change.push(candidate);
+                        return;
+                    }
+                }
+                recipients.push({
+                    key: recipientKey,
+                    utxo: confidentialUtxo(plaintext, this.#owner, this.#assets),
+                });
+            }
+            catch {
+                // A dummy slot fails the transaction-key decrypt; skip it.
+            }
+        });
+        const spent = this.#spentAmounts(tx.nullifiers);
+        // Paying yourself keeps every output, so nothing distinguishes it from
+        // change except that the change covers the whole spend.
+        if (recipients.length === 0 && covered(spent, change)) {
+            this.#recordSplit(tx, spent);
+            return;
+        }
+        const entry = this.#isRingEntry(tx.nullifiers, change, recipients);
+        const kind = entry
+            ? "ringEntry"
+            : recipients.length === 0
+                ? "publicWithdrawal"
+                : "privateTransfer";
+        const recipientKeys = recipients.map((recipient) => recipient.key);
+        this.#recordOutboundTransfer(tx, spent, change, kind, !entry && recipientKeys.length === 1 ? recipientKeys[0] : undefined, entry ? "selfTransfer" : this.#transferDirection(recipientKeys));
+    }
+    #isRingEntry(nullifiers, change, recipients) {
+        const inputs = this.#spentEntries(nullifiers);
+        const rings = new Set(recipients.map(({ utxo }) => utxo.ringProgramId));
+        const assets = new Set(recipients.map(({ utxo }) => utxo.asset));
+        return (inputs.length > 0 &&
+            inputs.every((entry) => entry.utxo.ringProgramId === undefined) &&
+            change.every((utxo) => utxo.ringProgramId === undefined) &&
+            recipients.length > 0 &&
+            rings.size === 1 &&
+            assets.size === 1 &&
+            recipients.every(({ key, utxo }) => this.#isSelf(key) && utxo.ringProgramId !== undefined) &&
+            sameAmounts(this.#spentAmounts(nullifiers), [
+                ...change,
+                ...recipients.map(({ utxo }) => utxo),
+            ]));
+    }
+    /**
+     * Decode one candidate slot, dispatching on its encoding and scheme byte.
+     * Recipient and confidential slots are 1:1 and verified against the slot's
+     * committed leaf; the split sender bundle, passed as slot 0, stores its
+     * change against the whole transaction.
+     */
+    decodeSlot(viewingPublicKey, site) {
+        const siteKey = `${String(site.transaction)}:${String(site.slot)}`;
+        if (this.#processedSlots.has(siteKey))
+            return;
+        const tx = this.#transactions[site.transaction];
+        const slot = tx?.outputSlots[site.slot];
+        if (tx === undefined || slot === undefined) {
+            this.undecryptableCandidates++;
+            return;
+        }
+        let frame;
+        try {
+            frame = readOutputData(slot.payload);
+        }
+        catch {
+            this.undecryptableCandidates++;
+            return;
+        }
+        const { outputContext } = slot;
+        const { body } = frame;
+        if (frame.encoding === "plaintext" && frame.scheme === EncryptedScheme.proofless) {
+            let deposit;
+            let utxo;
+            try {
+                deposit = decodeProofless(body);
+                utxo = prooflessUtxo(deposit, this.#owner);
+            }
+            catch (error) {
+                this.#recordUndecryptable(error, siteKey);
+                return;
+            }
+            this.#resolveAssetCandidate(siteKey);
+            if (this.#storeRecipientUtxos([utxo], outputContext, deposit.dataHash, deposit.ringDataHash)) {
+                this.#processedSlots.add(siteKey);
+                this.#recordDeposit(tx, outputContext, utxo);
+            }
+            return;
+        }
+        if (frame.encoding === "plaintext" && frame.scheme === EncryptedScheme.plaintextTransfer) {
+            let utxos;
+            try {
+                utxos = plaintextTransferUtxos(decodePlaintextTransfer(body), this.#assets, SOL_MINT, firstNullifierOf(tx));
+            }
+            catch (error) {
+                this.#recordUndecryptable(error, siteKey);
+                return;
+            }
+            this.#resolveAssetCandidate(siteKey);
+            for (const utxo of utxos)
+                this.#storeInTx(utxo, tx);
+            this.#processedSlots.add(siteKey);
+            return;
+        }
+        if (frame.encoding === "encrypted" &&
+            (frame.scheme === EncryptedScheme.confidential ||
+                frame.scheme === EncryptedScheme.ringConfidential)) {
+            let utxo;
+            let ciphertext;
+            try {
+                ciphertext = splitEmbeddedKey(body).rest;
+            }
+            catch (error) {
+                this.#recordUndecryptable(error, siteKey);
+                return;
+            }
+            const decrypted = this.#decryptSlot(viewingPublicKey, tx, ciphertext, site.slot, siteKey);
+            if (decrypted === undefined)
+                return;
+            try {
+                utxo = confidentialUtxo(decodeConfidential(decrypted), this.#owner, this.#assets);
+            }
+            catch (error) {
+                this.#recordUndecryptable(error, siteKey);
+                return;
+            }
+            this.#resolveAssetCandidate(siteKey);
+            if (this.#storeRecipientUtxos([utxo], outputContext, undefined, undefined)) {
+                this.#processedSlots.add(siteKey);
+                // A slot the wallet itself authored is its own change or self-send
+                // output; its outbound history is recorded once per transaction by
+                // `recordConfidentialSend`, so it must not also be logged here as an
+                // inbound receipt.
+                if (!this.#authored(tx, viewingPublicKey)) {
+                    this.#recordReceived(tx, site.slot, utxo);
+                }
+            }
+            return;
+        }
+        if (frame.encoding === "encrypted" && frame.scheme === EncryptedScheme.split) {
+            let utxos;
+            const decrypted = this.#decryptSlot(viewingPublicKey, tx, body, site.slot, siteKey);
+            if (decrypted === undefined)
+                return;
+            try {
+                utxos = splitBundleUtxos(decodeSplitBundle(decrypted), this.#assets, firstNullifierOf(tx));
+            }
+            catch (error) {
+                this.#recordUndecryptable(error, siteKey);
+                return;
+            }
+            this.#resolveAssetCandidate(siteKey);
+            for (const utxo of utxos)
+                this.#storeInTx(utxo, tx);
+            this.#processedSlots.add(siteKey);
+            if (!this.#processedOutbound.has(site.transaction)) {
+                this.#processedOutbound.add(site.transaction);
+                this.#recordSplit(tx, this.#spentAmounts(tx.nullifiers));
+            }
+            return;
+        }
+        this.undecryptableCandidates++;
+    }
+    /**
+     * Each merge output decrypts from its own transaction, so one pass reaches
+     * every site in any order; a site whose derivations are pending is reached
+     * again in the next round.
+     */
+    resolveMergeSites(sites) {
+        for (const site of sites) {
+            const siteKey = `${String(site.transaction)}:${String(site.slot)}`;
+            if (this.#processedSlots.has(siteKey))
+                continue;
+            const tx = this.#transactions[site.transaction];
+            if (tx === undefined || tx.outputSlots[site.slot] === undefined) {
+                this.undecryptableCandidates++;
+                continue;
+            }
+            this.#reconstructMerge(tx, site, siteKey);
+        }
+    }
+    /** Check after every key round and newly discovered input has been resolved. */
+    assertOwnedMergesDecoded(sites, identityTag) {
+        const ownedNullifiers = new Set(this.#utxos.map((entry) => bytesKey(entry.nullifier)));
+        for (const site of sites) {
+            if (this.#processedSlots.has(`${String(site.transaction)}:${String(site.slot)}`))
+                continue;
+            const tx = this.#transactions[site.transaction];
+            const slot = tx?.outputSlots[site.slot];
+            if (tx === undefined || slot === undefined)
+                continue;
+            if (this.#outputHashes.has(bytesKey(slot.outputContext.hash)))
+                continue;
+            if (equalBytes(slot.viewTag, identityTag) ||
+                tx.nullifiers.some((nullifier) => ownedNullifiers.has(bytesKey(nullifier)))) {
+                throw new TransactionError("TRANSACTION_MERGE_OUTPUT_UNDECRYPTABLE");
+            }
+        }
+    }
+    /**
+     * A merge output publishes its amount and mint under a key derived from the
+     * nullifier secret and the first nullifier, so the owner rebuilds the output
+     * whichever inputs the merger folded in. A default merge proof binds that
+     * ciphertext; a ring merge publishes it unverified. The cipher is
+     * unauthenticated: another wallet's merge, or a wrong ring merge ciphertext,
+     * decrypts to noise, which the plaintext range check or the commitment
+     * rejects, and the slot counts as undecryptable.
+     */
+    #reconstructMerge(tx, site, siteKey) {
+        const slot = tx.outputSlots[site.slot];
+        const firstNullifier = tx.nullifiers[0];
+        // A merge publishes its sent nullifiers; compact padding is left out.
+        if (slot === undefined ||
+            firstNullifier === undefined ||
+            mergePaddedInputCount(tx.nullifiers.length) === undefined) {
+            this.undecryptableCandidates++;
+            return;
+        }
+        const body = readMergeOutputBody(slot.payload);
+        // A ring merge leads with its output ring data hash, and the transaction
+        // names its ring program; a body and transaction that disagree are not a
+        // merge this wallet can rebuild.
+        if (body === undefined ||
+            (body.ringDataHash === undefined) !== (tx.ringProgramId === undefined)) {
+            this.undecryptableCandidates++;
+            return;
+        }
+        // Requested together so one round answers both.
+        let key;
+        let outputBlinding;
+        try {
+            key = this.#keys.derive({ kind: "mergeOutputKey", firstNullifier });
+            outputBlinding = this.#keys.derive({ kind: "mergeOutputBlinding", firstNullifier });
+            if (key === undefined || outputBlinding === undefined)
+                return;
+            const plaintext = decryptMergeOutput(body.encrypted, key);
+            const utxo = new Utxo({
+                owner: this.#owner,
+                asset: plaintext.mint,
+                amount: plaintext.amount,
+                blinding: outputBlinding,
+                ...(tx.ringProgramId === undefined ? {} : { ringProgramId: tx.ringProgramId }),
+            });
+            const hash = utxo.hash(this.#nullifierPublicKey, SYNC_TREE_ID, undefined, body.ringDataHash);
+            if (!equalBytes(hash, slot.outputContext.hash)) {
+                this.undecryptableCandidates++;
+                return;
+            }
+            if (this.#storeRecipientUtxos([utxo], slot.outputContext, undefined, body.ringDataHash)) {
+                this.#processedSlots.add(siteKey);
+                this.#recordMerge(tx, slot.outputContext, utxo);
+            }
+        }
+        catch (error) {
+            this.#recordUndecryptable(error, siteKey);
+        }
+        finally {
+            key?.fill(0);
+            outputBlinding?.fill(0);
+        }
+    }
+    /** The published transaction key and salt every encrypted scheme opens under. */
+    #envelope(tx) {
+        if (tx.txViewingPublicKey === undefined || tx.salt === undefined) {
+            throw new TransactionError("TRANSACTION_DESERIALIZE", { field: "envelope" });
+        }
+        return { txViewingPublicKey: tx.txViewingPublicKey, salt: tx.salt };
+    }
+    /**
+     * The transfer cipher over one slot with this wallet's viewing key, or
+     * `undefined` while the memo has no answer yet. A transaction without an
+     * envelope is undecryptable, not pending.
+     */
+    #decryptSlot(viewingPublicKey, tx, ciphertext, slotIndex, siteKey) {
+        let envelope;
+        try {
+            envelope = this.#envelope(tx);
+        }
+        catch (error) {
+            this.#recordUndecryptable(error, siteKey);
+            return undefined;
+        }
+        return this.#open({
+            ciphertext,
+            viewingPublicKey,
+            txViewingPublicKey: envelope.txViewingPublicKey,
+            salt: envelope.salt,
+            slotIndex,
+            label: "transfer",
+        });
+    }
+    /** `undefined` while the memo has no answer, or for a sender-picked small-order transaction key. */
+    #open(request) {
+        if (isSmallOrder(request.txViewingPublicKey)) {
+            this.undecryptableCandidates++;
+            return undefined;
+        }
+        return this.#keys.decrypt(request);
+    }
+    /**
+     * Open only the two stable discovery families: this viewing key's bootstrap
+     * tag and the shielded identity's signing tag.
+     */
+    processStableTags(input) {
+        const { index } = input;
+        const recipientSites = (tag) => index.recipientSites.get(tag) ?? [];
+        const identityTag = bytesKey(input.identityTag);
+        for (const viewingPublicKey of this.#viewingPublicKeys) {
+            for (const site of recipientSites(bytesKey(viewingPublicKey.x()))) {
+                this.decodeSlot(viewingPublicKey, site);
+            }
+            for (const site of recipientSites(identityTag))
+                this.decodeSlot(viewingPublicKey, site);
+            for (const transaction of index.senderSites.get(identityTag) ?? []) {
+                this.decodeSlot(viewingPublicKey, { transaction, slot: 0 });
+            }
+            this.#transactions.forEach((tx, position) => {
+                this.recordConfidentialSend(tx, position, viewingPublicKey);
+            });
+        }
+    }
+}
+export async function decryptTransactions(input) {
+    await initializePoseidon();
+    checkKeysIdentity(input.keys, input.wallet.identity);
+    const identity = input.keys.address();
+    const viewingPublicKeys = checkViewingPublicKeys(input.keys, identity);
+    const current = input.wallet._state();
+    const index = buildTagIndex(input.transactions);
+    // Before the pass, which needs the full key set: seeded with the identity's
+    // key and extended with every key held, so it holds every key this wallet
+    // has ever been given -- including keys a later sync no longer holds.
+    const viewingKeyHistory = ensureViewingKeyEntries(current.viewingKeyHistory, viewingPublicKeys);
+    const identityTag = identity.signingPublicKey.confidentialViewTag();
+    const mergeSites = index.mergeSites;
+    const memo = new KeyMemo(input.keys);
+    try {
+        for (let round = 0; round < maxKeyRounds(mergeSites.length); round++) {
+            const pass = new SyncPass({
+                identity,
+                viewingPublicKeys,
+                keys: memo,
+                assets: input.wallet.registry,
+                transactions: input.transactions,
+                utxos: current.utxos,
+                rows: current.transactions,
+                selfViewingPublicKeys: viewingKeyHistory.map((entry) => entry.viewingPublicKey),
+            });
+            pass.processStableTags({ identityTag, index });
+            pass.resolveMergeSites(mergeSites);
+            if (memo.pending()) {
+                await memo.resolve(input.context);
+                continue;
+            }
+            pass.assertOwnedMergesDecoded(mergeSites, identityTag);
+            return commitPass(input, pass, index, viewingKeyHistory);
+        }
+        throw new TransactionError("TRANSACTION_KEYS_UNRESOLVED");
+    }
+    finally {
+        memo.destroy();
+    }
+}
+function commitPass(input, pass, index, viewingKeyHistory) {
+    const current = input.wallet._state();
+    const nullifiers = new Set(current.nullifiers);
+    for (const tx of input.transactions) {
+        for (const nullifier of tx.nullifiers)
+            nullifiers.add(bytesKey(nullifier));
+    }
+    const utxos = pass
+        .utxos()
+        .map((entry) => entry.spent || !nullifiers.has(bytesKey(entry.nullifier))
+        ? entry
+        : Object.freeze({ ...entry, spent: true }));
+    const transactions = [...pass.rows()].sort((left, right) => compareBigints(left.id.slot, right.id.slot) ||
+        left.id.signature.localeCompare(right.id.signature) ||
+        compareBigints(left.id.index, right.id.index));
+    input.wallet._replace({
+        utxos,
+        transactions,
+        nullifiers,
+        viewingKeyHistory,
+        lastSynced: input.config?.syncedAt ?? 0n,
+    });
+    return Object.freeze({
+        storedUtxos: pass.storedUtxos,
+        unparsedTransactions: index.unparsedTransactions,
+        undecryptableCandidates: pass.undecryptableCandidates,
+        unknownAssetIds: pass.unknownAssetIds(),
+        unknownAssetFields: pass.unknownAssetFields(),
+    });
+}
+export async function decryptTransactionsWorkerEquivalent(input) {
+    return decryptTransactions(input);
+}
+/** Decrypt a complete indexed history into a read-only balance view. */
+export async function decryptToBalances(input) {
+    await initializePoseidon();
+    const identity = input.keypair.shieldedAddress();
+    const wallet = new Wallet({ identity, registry: input.registry });
+    const keys = LocalShieldedKeys.fromKeypair(input.keypair);
+    try {
+        await decryptTransactions({ wallet, keys, transactions: input.transactions });
+    }
+    finally {
+        keys.destroy();
+    }
+    return Object.freeze({
+        balance: (mint, filter) => wallet.balance(mint, filter),
+        balances: (skipUtxos = false) => wallet.balances(skipUtxos),
+    });
+}

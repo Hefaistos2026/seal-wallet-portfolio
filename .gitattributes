@@ -1,0 +1,4 @@
+# the public source zip of a Seal Wallet release holds the extension only
+web-term/ export-ignore
+web-ops/ export-ignore
+ops-test/ export-ignore

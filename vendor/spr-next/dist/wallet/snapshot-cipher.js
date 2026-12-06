@@ -1,0 +1,167 @@
+import { deserializeWallet } from "../transaction/wallet/persistence.js";
+import { WalletError } from "./error.js";
+import { base64Bytes, base64Text } from "./internal.js";
+import { equalBytes } from "../interface/bytes.js";
+const SNAPSHOT_DOMAIN = "zolana/wallet-snapshot/v1";
+const ENVELOPE_VERSION = 1;
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+/**
+ * AES-256-GCM over the snapshot, keyed from the keypair's viewing secret under
+ * the snapshot domain. The tag binds the wallet identity and the snapshot
+ * version, a modified snapshot or one sealed for another wallet fails to open.
+ */
+export function walletSnapshotCipher(keypair) {
+    return snapshotCipher(keypair.shieldedAddress(), () => snapshotKey(keypair));
+}
+/**
+ * `walletSnapshotCipher` for a wallet whose viewing secret lives elsewhere:
+ * `key` is the AES-GCM key `walletSnapshotKey` derives from material the key
+ * holder handed out, the envelope and its identity binding are the same.
+ */
+export function keyedWalletSnapshotCipher(identity, key) {
+    if (key.algorithm.name !== "AES-GCM" ||
+        !("length" in key.algorithm) ||
+        key.algorithm.length !== 256 ||
+        !key.usages.includes("encrypt") ||
+        !key.usages.includes("decrypt")) {
+        throw new WalletError("WALLET_SNAPSHOT", { details: { field: "key" } });
+    }
+    return snapshotCipher(identity, () => Promise.resolve(key));
+}
+/**
+ * The snapshot key `walletSnapshotCipher` derives from a viewing secret, over
+ * 32 bytes of key material the caller obtained instead. Consumes
+ * `consumeSecret`, wiping it on both success and failure; pass a copy if
+ * the caller needs to retain its buffer.
+ */
+export async function walletSnapshotKey(consumeSecret) {
+    if (consumeSecret.length !== 32) {
+        consumeSecret.fill(0);
+        throw new WalletError("WALLET_SNAPSHOT", { details: { field: "secret" } });
+    }
+    const ikmBytes = new Uint8Array(consumeSecret);
+    try {
+        const ikm = await globalThis.crypto.subtle.importKey("raw", ikmBytes, "HKDF", false, [
+            "deriveKey",
+        ]);
+        return await globalThis.crypto.subtle.deriveKey({
+            name: "HKDF",
+            hash: "SHA-256",
+            salt: new Uint8Array(0),
+            info: encoder.encode(SNAPSHOT_DOMAIN),
+        }, ikm, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+    }
+    finally {
+        ikmBytes.fill(0);
+        consumeSecret.fill(0);
+    }
+}
+function snapshotCipher(address, snapshotKey) {
+    const identity = address.toBytes();
+    return Object.freeze({
+        async seal(snapshot) {
+            const snapshotVersion = checkedSnapshot(snapshot, identity);
+            const key = await snapshotKey();
+            const nonce = new Uint8Array(12);
+            globalThis.crypto.getRandomValues(nonce);
+            const data = new Uint8Array(await globalThis.crypto.subtle.encrypt({ name: "AES-GCM", iv: nonce, additionalData: sealedContext(identity, snapshotVersion) }, key, encoder.encode(snapshot)));
+            const envelope = {
+                v: ENVELOPE_VERSION,
+                snapshotVersion,
+                nonce: base64Text(nonce),
+                data: base64Text(data),
+            };
+            return JSON.stringify(envelope);
+        },
+        async open(sealed) {
+            const envelope = parseEnvelope(sealed);
+            const key = await snapshotKey();
+            let plaintext;
+            try {
+                plaintext = await globalThis.crypto.subtle.decrypt({
+                    name: "AES-GCM",
+                    iv: base64Bytes(envelope.nonce),
+                    additionalData: sealedContext(identity, envelope.snapshotVersion),
+                }, key, base64Bytes(envelope.data));
+            }
+            catch (cause) {
+                throw new WalletError("WALLET_SNAPSHOT", { cause });
+            }
+            const snapshot = decoder.decode(plaintext);
+            if (checkedSnapshot(snapshot, identity) !== envelope.snapshotVersion) {
+                throw new WalletError("WALLET_SNAPSHOT");
+            }
+            return snapshot;
+        },
+    });
+}
+function checkedSnapshot(snapshot, identity) {
+    let version;
+    try {
+        version = JSON.parse(snapshot).version;
+    }
+    catch (cause) {
+        throw new WalletError("WALLET_SNAPSHOT", { cause });
+    }
+    if (typeof version !== "number" || !Number.isInteger(version) || version < 0 || version > 255) {
+        throw new WalletError("WALLET_SNAPSHOT");
+    }
+    let snapshotIdentity;
+    try {
+        snapshotIdentity = deserializeWallet(snapshot).identity.toBytes();
+    }
+    catch (cause) {
+        throw new WalletError("WALLET_SNAPSHOT", { cause });
+    }
+    if (!equalBytes(snapshotIdentity, identity))
+        throw new WalletError("WALLET_SNAPSHOT");
+    return version;
+}
+function parseEnvelope(sealed) {
+    let value;
+    try {
+        value = JSON.parse(sealed);
+    }
+    catch (cause) {
+        throw new WalletError("WALLET_SNAPSHOT", { cause });
+    }
+    if (typeof value !== "object" || value === null)
+        throw new WalletError("WALLET_SNAPSHOT");
+    const envelope = value;
+    const snapshotVersion = envelope["snapshotVersion"];
+    if (envelope["v"] !== ENVELOPE_VERSION ||
+        typeof snapshotVersion !== "number" ||
+        !Number.isInteger(snapshotVersion) ||
+        snapshotVersion < 0 ||
+        snapshotVersion > 255 ||
+        typeof envelope["nonce"] !== "string" ||
+        typeof envelope["data"] !== "string") {
+        throw new WalletError("WALLET_SNAPSHOT");
+    }
+    return {
+        v: ENVELOPE_VERSION,
+        snapshotVersion,
+        nonce: envelope["nonce"],
+        data: envelope["data"],
+    };
+}
+function sealedContext(identity, snapshotVersion) {
+    const domain = encoder.encode(SNAPSHOT_DOMAIN);
+    const context = new Uint8Array(domain.length + identity.length + 1);
+    context.set(domain, 0);
+    context.set(identity, domain.length);
+    context[context.length - 1] = snapshotVersion;
+    return context;
+}
+async function snapshotKey(keypair) {
+    const viewing = keypair.viewingKey();
+    const secret = viewing.secretBytes();
+    try {
+        return await walletSnapshotKey(new Uint8Array(secret));
+    }
+    finally {
+        secret.fill(0);
+        viewing.destroy();
+    }
+}

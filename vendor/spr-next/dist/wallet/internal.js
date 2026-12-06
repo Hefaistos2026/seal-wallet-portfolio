@@ -1,0 +1,60 @@
+import { getBase64Encoder } from "@solana/kit";
+import { reserveEntries } from "../flows/reserve.js";
+import { TransactionError } from "../transaction/error.js";
+import { WalletError } from "./error.js";
+/** @internal Named-input conflicts surface as `WALLET_NOTE_RESERVED`. */
+export function reserveWalletEntries(wallet, entries) {
+    try {
+        return reserveEntries(wallet, entries);
+    }
+    catch (cause) {
+        if (cause instanceof TransactionError && cause.code === "TRANSACTION_NOTE_RESERVED") {
+            throw new WalletError("WALLET_NOTE_RESERVED", {
+                ...(cause.details === undefined ? {} : { details: cause.details }),
+                cause,
+            });
+        }
+        throw cause;
+    }
+}
+const base64Encoder = getBase64Encoder();
+export function copy32(value, field) {
+    if (!(value instanceof Uint8Array) || value.length !== 32) {
+        throw new WalletError("WALLET_INVALID_LENGTH", {
+            details: {
+                field,
+                expected: 32,
+                actual: value instanceof Uint8Array ? value.length : -1,
+            },
+        });
+    }
+    return new Uint8Array(value);
+}
+/** Bytes per `String.fromCharCode` call: a spread of a whole megabyte-sized array overflows the stack. */
+const BASE64_CHUNK = 0x8000;
+/** Standard base64 of `bytes`, sized for sealed snapshots that run to megabytes. */
+export function base64Text(bytes) {
+    let binary = "";
+    for (let offset = 0; offset < bytes.length; offset += BASE64_CHUNK) {
+        binary += String.fromCharCode(...bytes.subarray(offset, offset + BASE64_CHUNK));
+    }
+    return btoa(binary);
+}
+export function base64Bytes(value) {
+    if (typeof value !== "string")
+        throw new WalletError("WALLET_INVALID_BASE64");
+    const clean = value.endsWith("==")
+        ? value.slice(0, -2)
+        : value.endsWith("=")
+            ? value.slice(0, -1)
+            : value;
+    if (clean.length % 4 === 1 || !/^[A-Za-z0-9+/]*$/u.test(clean)) {
+        throw new WalletError("WALLET_INVALID_BASE64");
+    }
+    try {
+        return new Uint8Array(base64Encoder.encode(clean));
+    }
+    catch {
+        throw new WalletError("WALLET_INVALID_BASE64");
+    }
+}

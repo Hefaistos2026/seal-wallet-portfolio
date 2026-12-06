@@ -1,0 +1,6 @@
+node_modules/
+dist/
+*.zip
+
+# the vendored Helius SDK build (Ops) is part of the source
+!vendor/spr-next/dist/

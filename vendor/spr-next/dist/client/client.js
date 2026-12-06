@@ -1,0 +1,822 @@
+import { prepareMerge } from "./prover/merge.js";
+import { prepareTransfer, checkedTransferCache } from "./prover/assembly.js";
+import { checkedContextSlot, proveThroughAuthority } from "./prover/indexed.js";
+import { assertIsAddress, assertIsSignature, getBase64Encoder, } from "@solana/kit";
+import { SprApi } from "../api/index.js";
+import { resolveClientEndpoints } from "../endpoint.js";
+import { equalBytes } from "../interface/bytes.js";
+import { mergeTransactInstruction, transactInstruction, } from "../interface/instructions/index.js";
+import { treeAddress } from "../interface/pda/index.js";
+import { DEFAULT_TREE_ID } from "../interface/tree-slot.js";
+import { PreparedMerge } from "../transaction/instructions/builders.js";
+import { SppProofInputs } from "../transaction/instructions/transact.js";
+import { checkAuthorizedBinding, checkTransactData } from "../transaction/wallet/intent.js";
+import { compileUnsignedTransaction } from "../flows/compile.js";
+import { checkedComputeUnitLimit, checkedPriorityFee } from "../flows/internal.js";
+import { ClientError, fromClientCause } from "./error.js";
+import { checkedServiceUrl, hasProofMethods, inputTreeAddress } from "./internal.js";
+import { SprIndexer } from "./indexer.js";
+import { KeypairProofAuthority } from "./keys.js";
+import { authorizedPrivateTransactionMaterial, } from "./ports.js";
+import { createKitClients, runKitRpc, } from "./kit.js";
+import { assemble, authorizeHiddenOwner, checkedProverInputs, ownerSignerAddresses, signTransactMessage, } from "./prover/assembly.js";
+import { ProverClient, } from "./prover/client.js";
+import { checkedProvingKeySet } from "./prover/key-set.js";
+import { assembleMerge } from "./prover/merge.js";
+import { compressProof } from "./prover/proof.js";
+import { DEFAULT_INDEXER_RPC_CONFIG, indexerPollTimeout, pollUntil, validatePollConfig, } from "./retry.js";
+import {} from "./rpc.js";
+/**
+ * Compute-unit ceiling a private transaction is submitted with unless the
+ * caller overrides it, matching Rust's `DEFAULT_TRANSACT_CU_LIMIT`. A shielded
+ * transact verifies a Groth16 proof on chain, which does not fit inside the
+ * budget a legacy transaction received per instruction.
+ *
+ * Sized from the widest shape this client can send on the rail it sends it on:
+ * proving goes through the EdDSA rail, and the widest confidential transaction,
+ * 49x2 with every input real, consumes 305,340 CU on a validator
+ * (`program-tests/spp-test-validator/tests/max_shapes.rs`). The remaining
+ * headroom absorbs the per-input `create_nullifier_pdas` cost, which moves with
+ * tree state rather than with the shape.
+ *
+ * Under transaction version 1 this rides in the message header, and requested
+ * units rather than consumed ones set the priority fee, so a caller sending
+ * only small shapes should pass a lower `computeUnitLimit`.
+ */
+const DEFAULT_TRANSACT_CU_LIMIT = 450_000;
+const DEFAULT_COMMITMENT = "confirmed";
+export class SprClient {
+    tree;
+    treeId;
+    solanaRpc;
+    solanaRpcSubscriptions;
+    commitment;
+    /** The prover server, for a `LocalKeys` to forward completed inputs to. */
+    proofService;
+    #indexer;
+    #prover;
+    #computeUnitLimit;
+    #priorityFee;
+    #indexerConfig;
+    #proofDataSource;
+    constructor(input) {
+        const candidate = input;
+        if (typeof candidate !== "object" || candidate === null) {
+            throw new ClientError("CLIENT_INVALID_CONFIG");
+        }
+        if (input.proofDataSource !== undefined &&
+            input.proofDataSource !== "client" &&
+            input.proofDataSource !== "prover")
+            throw new ClientError("CLIENT_INVALID_CONFIG", { details: { field: "proofDataSource" } });
+        const treeId = input.treeId ?? DEFAULT_TREE_ID;
+        if (!Number.isInteger(treeId) || treeId < 0 || treeId > 0xffff) {
+            throw new ClientError("CLIENT_INVALID_CONFIG", { details: { field: "treeId" } });
+        }
+        const tree = input.tree ?? treeAddress(treeId);
+        checkedAddress(tree, "tree");
+        // The id is what every commitment hashes under; an address naming another
+        // tree would prove against one tree and submit to another.
+        if (tree !== treeAddress(treeId)) {
+            throw new ClientError("CLIENT_INVALID_CONFIG", { details: { field: "tree" } });
+        }
+        const commitment = input.commitment ?? DEFAULT_COMMITMENT;
+        if (!isCommitment(commitment)) {
+            throw new ClientError("CLIENT_INVALID_CONFIG", { details: { field: "commitment" } });
+        }
+        if (input.fetch !== undefined && typeof input.fetch !== "function") {
+            throw new ClientError("CLIENT_INVALID_CONFIG", { details: { field: "fetch" } });
+        }
+        const provingKeys = input.provingKeys === undefined
+            ? undefined
+            : checkedProvingKeySet(input.provingKeys, "provingKeys");
+        if (provingKeys !== undefined && input.proofDataSource !== "client") {
+            throw new ClientError("CLIENT_INVALID_CONFIG", { details: { field: "proofDataSource" } });
+        }
+        const endpoints = resolveClientEndpoints(input);
+        const kit = createKitClients({
+            solanaRpcUrl: endpoints.solana,
+            ...(endpoints.solanaRpcSubscriptions === undefined
+                ? {}
+                : { solanaRpcSubscriptionsUrl: endpoints.solanaRpcSubscriptions }),
+            ...(input.fetch === undefined ? {} : { fetch: input.fetch }),
+        });
+        const allowInsecureHttp = input.allowInsecureHttp ?? false;
+        const indexerUrl = checkedServiceUrl(endpoints.photon, endpoints.photonField, allowInsecureHttp);
+        const proverUrl = checkedServiceUrl(endpoints.prover, endpoints.proverField, allowInsecureHttp);
+        let indexer;
+        try {
+            indexer = new SprIndexer(new SprApi({
+                url: indexerUrl,
+                ...(input.apiKey === undefined ? {} : { apiKey: input.apiKey }),
+                ...(input.fetch === undefined ? {} : { fetch: input.fetch }),
+            }));
+        }
+        catch (cause) {
+            throw new ClientError("CLIENT_INVALID_CONFIG", {
+                details: { field: input.apiKey === undefined ? endpoints.photonField : "apiKey" },
+                cause,
+            });
+        }
+        let prover;
+        try {
+            prover = new ProverClient({
+                url: proverUrl,
+                allowInsecureHttp,
+                ...(input.proverAsyncPoll === undefined ? {} : { asyncPoll: input.proverAsyncPoll }),
+                ...(input.fetch === undefined ? {} : { fetch: input.fetch }),
+                ...(input.proverTee === undefined ? {} : { tee: input.proverTee }),
+                ...(provingKeys === undefined ? {} : { provingKeys }),
+            });
+        }
+        catch (cause) {
+            throw new ClientError("CLIENT_INVALID_CONFIG", {
+                details: {
+                    field: input.proverAsyncPoll === undefined ? endpoints.proverField : "proverAsyncPoll",
+                },
+                cause,
+            });
+        }
+        this.#proofDataSource = input.proofDataSource ?? "prover";
+        this.#computeUnitLimit = checkedComputeUnitLimit(input.computeUnitLimit ?? DEFAULT_TRANSACT_CU_LIMIT);
+        checkedPriorityFee(input.priorityFeeLamports);
+        this.tree = tree;
+        this.treeId = treeId;
+        this.solanaRpc = kit.solanaRpc;
+        this.solanaRpcSubscriptions = kit.solanaRpcSubscriptions;
+        this.commitment = commitment;
+        this.#indexer = indexer;
+        this.#prover = prover;
+        this.proofService = prover;
+        this.#priorityFee = input.priorityFeeLamports;
+        const indexerConfig = input.indexerConfig ?? DEFAULT_INDEXER_RPC_CONFIG;
+        validatePollConfig(indexerConfig.poll);
+        this.#indexerConfig = indexerConfig;
+    }
+    /// Mirrors Rust's `SprClient::indexer_config`: the config every indexer
+    /// call falls back to and the schedule confirmation polls.
+    get indexerConfig() {
+        return this.#indexerConfig;
+    }
+    async getAccount(address, context) {
+        checkedAddress(address, "address");
+        const { value } = await runKitRpc("getAccountInfo", context, (abortSignal) => this.solanaRpc
+            .getAccountInfo(address, { commitment: this.commitment, encoding: "base64" })
+            .send({ abortSignal }));
+        return value === null ? undefined : decodeRpcAccount(value, "getAccountInfo");
+    }
+    /** Every account of one program, as Rust's `Rpc::get_program_accounts`. */
+    async getProgramAccounts(programId, context) {
+        checkedAddress(programId, "programId");
+        const accounts = await runKitRpc("getProgramAccounts", context, (abortSignal) => this.solanaRpc
+            .getProgramAccounts(programId, { commitment: this.commitment, encoding: "base64" })
+            .send({ abortSignal }));
+        return accounts.map((entry) => Object.freeze({
+            address: entry.pubkey,
+            account: decodeRpcAccount(entry.account, "getProgramAccounts"),
+        }));
+    }
+    async getMultipleAccounts(addresses, context) {
+        addresses.forEach((address) => checkedAddress(address, "address"));
+        const { value } = await runKitRpc("getMultipleAccounts", context, (abortSignal) => this.solanaRpc
+            .getMultipleAccounts(addresses, {
+            commitment: this.commitment,
+            encoding: "base64",
+        })
+            .send({ abortSignal }));
+        if (value.length !== addresses.length) {
+            throw new ClientError("CLIENT_INVALID_RPC_RESPONSE", {
+                details: {
+                    method: "getMultipleAccounts",
+                    expected: addresses.length,
+                    actual: value.length,
+                },
+            });
+        }
+        return Object.freeze(value.map((account) => account === null ? undefined : decodeRpcAccount(account, "getMultipleAccounts")));
+    }
+    async getBalance(address, context) {
+        checkedAddress(address, "address");
+        const { value } = await runKitRpc("getBalance", context, (abortSignal) => this.solanaRpc.getBalance(address, { commitment: this.commitment }).send({ abortSignal }));
+        return value;
+    }
+    async getLatestBlockhash(context) {
+        const { value } = await runKitRpc("getLatestBlockhash", context, (abortSignal) => this.solanaRpc.getLatestBlockhash({ commitment: this.commitment }).send({ abortSignal }));
+        return value;
+    }
+    async getSlot(context) {
+        return runKitRpc("getSlot", context, (abortSignal) => this.solanaRpc.getSlot({ commitment: this.commitment }).send({ abortSignal }));
+    }
+    getEncryptedUtxosByTags(request, config, context) {
+        return this.#indexer.getEncryptedUtxosByTags(request, this.#configOr(config), context);
+    }
+    getShieldedTransactionsByTags(request, config, context) {
+        return this.#indexer.getShieldedTransactionsByTags(request, this.#configOr(config), context);
+    }
+    getShieldedTransactionsByNullifiers(request, config, context) {
+        return this.#indexer.getShieldedTransactionsByNullifiers(request, this.#configOr(config), context);
+    }
+    getShieldedTransactionsBySignature(signature, config, context) {
+        checkedSignature(signature);
+        return this.#indexer.getShieldedTransactionsBySignature(signature, this.#configOr(config), context);
+    }
+    /**
+     * Wait until Solana confirms the transaction and Photon has indexed a Rings
+     * event for it.
+     *
+     * Confirming first turns a transaction that failed on chain into a chain
+     * error, instead of an indexer timeout that blames the wrong subsystem.
+     */
+    async confirmPrivateTransaction(signature, config, context) {
+        await this.confirmTransaction(signature, config, context);
+        await this.#pollIndexedTransaction(signature, config, context);
+    }
+    /**
+     * Poll the RPC until the signature reaches this client's commitment; returns
+     * the slot the transaction landed in, ready for `atSlot` freshness gates.
+     */
+    async confirmTransaction(signature, config, context) {
+        checkedSignature(signature);
+        const poll = validatePollConfig(this.#configOr(config).poll);
+        // Rust's `wait_for_rpc_confirmation` propagates every RPC error with `?` and
+        // only retries a signature that is merely not confirmed yet.
+        const slot = await pollUntil(() => this.#signatureConfirmed(signature, context), (landed) => landed !== undefined, {
+            config: poll,
+            ...(context === undefined ? {} : { context }),
+            retryErrors: false,
+            onTimeout: () => new ClientError("CLIENT_RPC", {
+                details: { method: "getSignatureStatuses", reason: "signature not confirmed" },
+            }),
+        });
+        // The accept predicate above guarantees the poll resolved with a slot.
+        return slot;
+    }
+    /**
+     * Photon lags the chain, so an on-chain confirmation alone is not enough for a
+     * caller that reads its own outputs back immediately.
+     *
+     * Every Rings event of one Solana transaction is persisted in a single
+     * database transaction, so a single visible event proves the whole transaction
+     * is indexed. Matching the event against the transaction's view tags would add
+     * no guarantee and would reject legitimate transactions whose events share a
+     * tag.
+     */
+    async #pollIndexedTransaction(signature, config, context) {
+        const resolved = this.#configOr(config);
+        const poll = validatePollConfig(resolved.poll);
+        // The poll below is the wait, so the inner request must not also gate on a slot.
+        const request = Object.freeze({ poll: resolved.poll });
+        await pollUntil(() => this.getShieldedTransactionsBySignature(signature, request, context), (response) => response.transactions.length > 0, {
+            config: poll,
+            ...(context === undefined ? {} : { context }),
+            onTimeout: (exhausted, lastCause) => indexerPollTimeout(exhausted, lastCause, signature),
+        });
+    }
+    /** Landed slot when the signature reached this client's commitment, else undefined. */
+    async #signatureConfirmed(signature, context) {
+        const { value } = await runKitRpc("getSignatureStatuses", context, (abortSignal) => this.solanaRpc.getSignatureStatuses([signature]).send({ abortSignal }));
+        const status = value[0];
+        if (status === null || status === undefined)
+            return undefined;
+        if (status.err !== null) {
+            throw new ClientError("CLIENT_RPC", {
+                details: { method: "getSignatureStatuses", reason: "transaction failed" },
+            });
+        }
+        return commitmentReached(status.confirmationStatus, this.commitment) ? status.slot : undefined;
+    }
+    getMerkleProofs(treeAccount, leaves, config, context) {
+        return this.#indexer.getMerkleProofs(treeAccount, leaves, this.#configOr(config), context);
+    }
+    getNonInclusionProofs(treeAccount, leaves, config, context) {
+        return this.#indexer.getNonInclusionProofs(treeAccount, leaves, this.#configOr(config), context);
+    }
+    getUserRecords(owners, config, context) {
+        return this.#indexer.getUserRecords(owners, this.#configOr(config), context);
+    }
+    /// `Some(config.unwrap_or(self.indexer_config))` in Rust: a caller who passes
+    /// nothing gets the client's config, not the indexer's own default.
+    #configOr(config) {
+        return config ?? this.#indexerConfig;
+    }
+    async getInputMerkleProofs(inputUtxoCommitments, config, context) {
+        const inputCandidates = inputUtxoCommitments;
+        if (!Array.isArray(inputCandidates)) {
+            throw new ClientError("CLIENT_INVALID_INPUT_CONTEXT");
+        }
+        const commitments = inputCandidates.map((candidate, index) => {
+            if (typeof candidate !== "object" || candidate === null) {
+                throw new ClientError("CLIENT_INVALID_INPUT_CONTEXT", { details: { index } });
+            }
+            const item = candidate;
+            const itemIndex = item["index"];
+            const utxoHash = item["utxoHash"];
+            const nullifier = item["nullifier"];
+            if (typeof itemIndex !== "number" ||
+                !Number.isSafeInteger(itemIndex) ||
+                itemIndex < 0 ||
+                !(utxoHash instanceof Uint8Array) ||
+                utxoHash.length !== 32 ||
+                !(nullifier instanceof Uint8Array) ||
+                nullifier.length !== 32) {
+                throw new ClientError("CLIENT_INVALID_INPUT_CONTEXT", { details: { index } });
+            }
+            return Object.freeze({
+                index: itemIndex,
+                utxoHash: new Uint8Array(utxoHash),
+                nullifier: new Uint8Array(nullifier),
+            });
+        });
+        const [state, nullifier] = await Promise.all([
+            this.getMerkleProofs(this.tree, commitments.map((item) => item.utxoHash), config, context),
+            this.getNonInclusionProofs(this.tree, commitments.map((item) => item.nullifier), config, context),
+        ]);
+        return this.#pairSpendProofs(commitments, state.proofs, nullifier.proofs);
+    }
+    /** One request per proof kind per input tree, padding included, the circuit publishes one root pair per tree slot. */
+    async #inputProofs(proofInputs, config, context) {
+        const commitments = proofInputs.inputContexts();
+        const dummyNullifiers = proofInputs.dummyNullifiers();
+        const realTrees = proofInputs.inputUtxos.filter((input) => input.requiresInclusion());
+        const dummyTrees = proofInputs.inputUtxos.filter((input) => !input.requiresInclusion());
+        const at = (inputs, treeId) => inputs.flatMap((input, index) => (input.treeId === treeId ? [index] : []));
+        const spends = new Map();
+        const dummies = new Map();
+        const treeIds = new Set(proofInputs.inputUtxos.map((input) => input.treeId));
+        await Promise.all([...treeIds].map(async (treeId) => {
+            const tree = inputTreeAddress(this, treeId);
+            const realAt = at(realTrees, treeId);
+            const dummyAt = at(dummyTrees, treeId);
+            const spent = commitments.filter((_, index) => realAt.includes(index));
+            const [state, nullifier] = await Promise.all([
+                spent.length === 0
+                    ? { proofs: [] }
+                    : this.getMerkleProofs(tree, spent.map((item) => item.utxoHash), config, context),
+                this.getNonInclusionProofs(tree, [
+                    ...spent.map((item) => item.nullifier),
+                    ...dummyNullifiers.filter((_, index) => dummyAt.includes(index)),
+                ], config, context),
+            ]);
+            const paired = this.#pairSpendProofs(spent, state.proofs, nullifier.proofs.slice(0, spent.length), tree);
+            const dummyAnswers = nullifier.proofs.slice(spent.length);
+            if (dummyAnswers.length !== dummyAt.length) {
+                throw new ClientError("CLIENT_INCOMPLETE_INPUT_PROOFS", {
+                    details: { expected: dummyAt.length, state: 0, nullifier: dummyAnswers.length },
+                });
+            }
+            paired.forEach((proof, position) => spends.set(realAt[position] ?? -1, proof));
+            dummyAnswers.forEach((proof, position) => {
+                const index = dummyAt[position] ?? -1;
+                if (proof.merkleContext.tree !== tree) {
+                    throw new ClientError("CLIENT_NULLIFIER_PROOF_TREE_MISMATCH", {
+                        details: { index },
+                    });
+                }
+                dummies.set(index, proof);
+            });
+        }));
+        const ordered = (proofs, count) => Array.from({ length: count }, (_, index) => {
+            const proof = proofs.get(index);
+            if (proof === undefined) {
+                throw new ClientError("CLIENT_MISSING_INPUT_MERKLE_PROOF", { details: { index } });
+            }
+            return proof;
+        });
+        return {
+            proofs: ordered(spends, commitments.length),
+            dummyProofs: ordered(dummies, dummyNullifiers.length),
+        };
+    }
+    /**
+     * Zips state and non-inclusion proofs into spend proofs, checking every leaf
+     * and tree. Rust finishes the state proof before starting the nullifier one,
+     * so a pair wrong in both ways names the state tree and not the nullifier
+     * leaf.
+     */
+    #pairSpendProofs(commitments, stateProofs, nullifierProofs, tree = this.tree) {
+        if (stateProofs.length !== commitments.length ||
+            nullifierProofs.length !== commitments.length) {
+            throw new ClientError("CLIENT_INCOMPLETE_INPUT_PROOFS", {
+                details: {
+                    expected: commitments.length,
+                    state: stateProofs.length,
+                    nullifier: nullifierProofs.length,
+                },
+            });
+        }
+        return Object.freeze(commitments.map((commitment, index) => {
+            const stateProof = stateProofs[index];
+            const nullifierProof = nullifierProofs[index];
+            if (!stateProof || !nullifierProof) {
+                throw new ClientError("CLIENT_MISSING_INPUT_MERKLE_PROOF", {
+                    details: { index },
+                });
+            }
+            if (!equalBytes(stateProof.leaf, commitment.utxoHash)) {
+                throw new ClientError("CLIENT_STATE_PROOF_LEAF_MISMATCH", {
+                    details: { index },
+                });
+            }
+            if (stateProof.merkleContext.tree !== tree) {
+                throw new ClientError("CLIENT_STATE_PROOF_TREE_MISMATCH", {
+                    details: { index },
+                });
+            }
+            if (!equalBytes(nullifierProof.leaf, commitment.nullifier)) {
+                throw new ClientError("CLIENT_NULLIFIER_PROOF_LEAF_MISMATCH", {
+                    details: { index },
+                });
+            }
+            if (nullifierProof.merkleContext.tree !== tree) {
+                throw new ClientError("CLIENT_NULLIFIER_PROOF_TREE_MISMATCH", {
+                    details: { index },
+                });
+            }
+            return Object.freeze({ state: stateProof, nullifier: nullifierProof });
+        }));
+    }
+    async proveTransact(proofInputs, keys, config, context) {
+        if (isKeypairArray(keys)) {
+            return this.#proving(async () => {
+                if (!(proofInputs instanceof SppProofInputs))
+                    throw new ClientError("CLIENT_INVALID_PROOF_INPUTS");
+                const authority = await KeypairProofAuthority.create(keys, proofInputs.inputUtxos, this.proofService);
+                try {
+                    return (await this.#proveTransfer(proofInputs, { kind: "confidential" }, authority, config, context)).data;
+                }
+                finally {
+                    authority.destroy();
+                }
+            });
+        }
+        return (await this.#proveTransfer(proofInputs, { kind: "confidential" }, keys, config, context))
+            .data;
+    }
+    async proveConfidentialEddsaTransact(proofInputs, owner, keys, config, context) {
+        return this.#proving(async () => {
+            if (!(proofInputs instanceof SppProofInputs)) {
+                throw new ClientError("CLIENT_INVALID_PROOF_INPUTS");
+            }
+            const authorization = await signTransactMessage(proofInputs, owner);
+            const { data } = await this.#proveTransfer(proofInputs, { kind: "confidentialEddsa", authorization }, keys, config, context);
+            return Object.freeze({
+                data,
+                ownerSigners: ownerSignerAddresses(proofInputs.inputUtxos, proofInputs.outputs, authorization.ownerPublicKey),
+            });
+        });
+    }
+    async proveRingTransact(proofInputs, ringProgramId, keys, config, context) {
+        checkedAddress(ringProgramId, "ringProgramId");
+        return this.#proveTransfer(proofInputs, { kind: "ring", ring: ringProgramId }, keys, config?.indexer, context, config?.outputTree);
+    }
+    proveAnonymousRingTransact(input, context) {
+        return this.#proving(async () => {
+            const candidate = input;
+            if (typeof candidate !== "object" || candidate === null) {
+                throw new ClientError("CLIENT_INVALID_PROOF_INPUTS");
+            }
+            const { proofInputs, ringProgramId, owner, keys, config } = input;
+            checkedAddress(ringProgramId, "ringProgramId");
+            const authorization = await authorizeHiddenOwner(proofInputs, owner);
+            const proven = await this.#proveTransfer(proofInputs, { kind: "anonymousRingEddsa", ring: ringProgramId, authorization }, keys, config?.indexer, context, config?.outputTree);
+            return Object.freeze({
+                ...proven,
+                ownerSigners: ownerSignerAddresses(proofInputs.inputUtxos, proofInputs.outputs, authorization.ownerPublicKey),
+            });
+        });
+    }
+    proverHealth(context) {
+        return this.#proving(() => this.#prover.health(context));
+    }
+    /** See `ProverClient.checkProvingKeys`: run it before the first proof. */
+    checkProverProvingKeys(context) {
+        return this.#proving(() => this.#prover.checkProvingKeys(context));
+    }
+    /**
+     * The prover's runtime key set, read over the channel `proverTee` attests
+     * and encrypts. Pass it as `provingKeys` to prove with it. See
+     * `ProverClient.fetchProvingKeySet`.
+     */
+    fetchProvingKeySet(context) {
+        return this.#proving(() => this.#prover.fetchProvingKeySet(context));
+    }
+    /** Attests the prover now against `proverTee`. */
+    attestProver(context) {
+        return this.#proving(() => this.#prover.attest(context));
+    }
+    get proofDataSource() {
+        return this.#proofDataSource;
+    }
+    async proveRingAuthorityTransact(proofInputs, ringProgramId, keys, context, outputTree) {
+        checkedAddress(ringProgramId, "ringProgramId");
+        return this.#proveTransfer(proofInputs, { kind: "ringAuthority", ring: ringProgramId }, keys, undefined, context, outputTree);
+    }
+    proveTransferInputs(inputs, context) {
+        return this.#proving(async () => {
+            const proof = await this.#prover.prove(checkedProverInputs(inputs), context);
+            return compressProof(proof).toTransactProof();
+        });
+    }
+    #proveTransfer(proofInputs, circuit, keys, config, context, outputTree = this) {
+        return this.#proving(async () => {
+            if (!(proofInputs instanceof SppProofInputs)) {
+                throw new ClientError("CLIENT_INVALID_PROOF_INPUTS");
+            }
+            checkProofAuthority(keys);
+            checkedTransferCache(proofInputs);
+            if (treeAddress(outputTree.treeId) !== outputTree.tree)
+                throw new ClientError("CLIENT_TREE_MISMATCH", {
+                    details: { transactionTree: outputTree.tree, clientTree: treeAddress(outputTree.treeId) },
+                });
+            // Output commitments bind the destination tree.
+            if (proofInputs.outputTreeId !== outputTree.treeId) {
+                throw new ClientError("CLIENT_TREE_ID_MISMATCH", {
+                    details: { expected: outputTree.treeId, actual: proofInputs.outputTreeId },
+                });
+            }
+            if (this.#proofDataSource === "prover") {
+                const prepared = prepareTransfer(proofInputs, circuit);
+                const { proof, trees } = await proveThroughAuthority(keys, this.#withMinContextSlot(prepared.inputs, config), context);
+                const complete = prepared.finish(trees);
+                return Object.freeze({
+                    data: complete.withProof(compressProof(proof)),
+                    roots: complete.roots,
+                });
+            }
+            const { proofs, dummyProofs } = await this.#inputProofs(proofInputs, config, context);
+            const assembled = assemble(proofInputs, proofs, dummyProofs, circuit);
+            const proof = await keys.prove(assembled.proverInputs, context);
+            return Object.freeze({
+                data: assembled.withProof(compressProof(proof)),
+                roots: assembled.roots,
+            });
+        });
+    }
+    proveMerge(input, context) {
+        return this.#proving(async () => {
+            const candidate = input;
+            if (typeof candidate !== "object" || candidate === null) {
+                throw new ClientError("CLIENT_INVALID_MERGE");
+            }
+            checkProofAuthority(input.keys);
+            if (!(input.prepared instanceof PreparedMerge)) {
+                throw new ClientError("CLIENT_INVALID_MERGE");
+            }
+            if (this.#proofDataSource === "prover") {
+                const prepared = prepareMerge(input.prepared, this.tree, input.cache);
+                const { proof, trees } = await proveThroughAuthority(input.keys, this.#withMinContextSlot(prepared.inputs, undefined), context);
+                const [tree] = trees;
+                if (tree === undefined)
+                    throw new ClientError("CLIENT_NO_INPUTS");
+                const complete = prepared.finish(tree);
+                const compressed = compressProof(proof);
+                return Object.freeze({
+                    data: complete.instructionData({ a: compressed.a, b: compressed.b, c: compressed.c }),
+                    outputHash: new Uint8Array(complete.outputHash),
+                });
+            }
+            const assembled = await assembleMerge(input.prepared, this, this.tree, context, input.cache);
+            const compressed = compressProof(await input.keys.proveMerge(assembled.proverInputs, context));
+            return Object.freeze({
+                data: assembled.instructionData({
+                    a: compressed.a,
+                    b: compressed.b,
+                    c: compressed.c,
+                }),
+                outputHash: new Uint8Array(assembled.outputHash),
+            });
+        });
+    }
+    async assembleAuthorizedMergeTransaction(input, context) {
+        const candidate = input;
+        const proved = typeof candidate === "object" && candidate !== null
+            ? candidate["proved"]
+            : undefined;
+        if (!hasMergeOutputBinding(proved)) {
+            throw new ClientError("CLIENT_INVALID_MERGE");
+        }
+        if (!equalBytes(proved.outputHash, proved.data.outputUtxoHash)) {
+            throw new ClientError("CLIENT_MERGE_OUTPUT_MISMATCH");
+        }
+        checkedAddress(input.feePayer, "feePayer");
+        checkedAddress(input.userRecord, "userRecord");
+        const lifetime = await this.getLatestBlockhash(context);
+        return await buildUnsignedMergeTransaction({
+            tree: this.tree,
+            feePayer: input.feePayer,
+            userRecord: input.userRecord,
+            lifetime,
+            ...(this.#priorityFee === undefined ? {} : { priorityFeeLamports: this.#priorityFee }),
+            data: input.proved.data,
+        });
+    }
+    async assembleAuthorizedPrivateTransaction(input, context) {
+        const candidate = input;
+        if (typeof candidate !== "object" || candidate === null) {
+            throw new ClientError("CLIENT_INVALID_TRANSACTION");
+        }
+        const fields = Reflect.ownKeys(candidate);
+        const allowed = ["authorized", "feePayer", "keys", "owner"];
+        if (!Object.hasOwn(candidate, "authorized") ||
+            !Object.hasOwn(candidate, "feePayer") ||
+            !Object.hasOwn(candidate, "keys") ||
+            fields.some((key) => typeof key !== "string" || !allowed.includes(key))) {
+            throw new ClientError("CLIENT_INVALID_TRANSACTION");
+        }
+        const feePayer = Reflect.get(candidate, "feePayer");
+        checkedAddress(feePayer, "feePayer");
+        const keys = Reflect.get(candidate, "keys");
+        checkProofAuthority(keys);
+        const owner = Reflect.get(candidate, "owner");
+        if (owner !== undefined)
+            checkTransactOwnerSigner(owner);
+        const authorized = authorizedPrivateTransactionMaterial(Reflect.get(candidate, "authorized"));
+        if (authorized === undefined) {
+            throw new ClientError("CLIENT_INVALID_TRANSACTION");
+        }
+        const { data, ownerSigners } = await this.#proveAuthorizedPrivateTransaction(authorized, feePayer, keys, owner, context);
+        checkTransactData(data, authorized.intent, intentMismatch);
+        const lifetime = await this.getLatestBlockhash(context);
+        return await buildUnsignedTransaction({
+            computeUnitLimit: this.#computeUnitLimit,
+            ...(this.#priorityFee === undefined ? {} : { priorityFeeLamports: this.#priorityFee }),
+            feePayer,
+            inputTree: authorized.tree,
+            outputTree: this.tree,
+            ownerSigners,
+            setupInstructions: authorized.setupInstructions,
+            ...(authorized.withdrawal === undefined ? {} : { withdrawal: authorized.withdrawal }),
+            data,
+            lifetime,
+        });
+    }
+    /** With `owner`, that owner authorizes inside the proof and signs no account. */
+    async #proveAuthorizedPrivateTransaction(authorized, feePayer, keys, owner, context) {
+        if (feePayer !== authorized.proofInputs.payer) {
+            throw new ClientError("CLIENT_FEE_PAYER_MISMATCH");
+        }
+        if (authorized.tree !== this.tree) {
+            throw new ClientError("CLIENT_TREE_MISMATCH", {
+                details: { transactionTree: authorized.tree, clientTree: this.tree },
+            });
+        }
+        checkAuthorizedBinding(authorized, intentMismatch);
+        if (owner !== undefined) {
+            return this.proveConfidentialEddsaTransact(authorized.proofInputs, owner, keys, undefined, context);
+        }
+        return Object.freeze({
+            data: await this.proveTransact(authorized.proofInputs, keys, undefined, context),
+            ownerSigners: ownerSignerAddresses(authorized.proofInputs.inputUtxos, authorized.proofInputs.outputs),
+        });
+    }
+    /** Every proving failure leaves as a `ClientError`. */
+    async #proving(run) {
+        try {
+            return await run();
+        }
+        catch (cause) {
+            throw fromClientCause(cause);
+        }
+    }
+    #withMinContextSlot(inputs, config) {
+        const requested = checkedContextSlot(inputs.minContextSlot);
+        const required = (config ?? this.#indexerConfig).requireSlot;
+        return required === undefined || (requested !== undefined && requested >= required)
+            ? inputs
+            : { ...inputs, minContextSlot: required };
+    }
+}
+function isKeypairArray(keys) {
+    return Array.isArray(keys);
+}
+/** A `ProofAuthority` is a structural type; a wrong argument fails here rather than as a missing method later. */
+function checkProofAuthority(keys) {
+    if (!hasProofMethods(keys))
+        throw new ClientError("CLIENT_INVALID_PROOF_AUTHORITY");
+}
+/** A `TransactOwnerSigner` is structural too: it signs and names its key. */
+function checkTransactOwnerSigner(owner) {
+    if (typeof owner !== "object" ||
+        owner === null ||
+        typeof Reflect.get(owner, "sign") !== "function" ||
+        typeof Reflect.get(owner, "signingPublicKey") !== "function") {
+        throw new ClientError("CLIENT_INVALID_TRANSACTION");
+    }
+}
+/** Mirrors Rust `MERGE_CU_LIMIT`. */
+export const MERGE_TRANSACT_COMPUTE_UNIT_LIMIT = 1_400_000;
+export async function buildUnsignedTransaction(input) {
+    checkedAddress(input.inputTree, "inputTree");
+    checkedAddress(input.outputTree, "outputTree");
+    return compileUnsignedTransaction({
+        feePayer: input.feePayer,
+        lifetime: input.lifetime,
+        computeUnitLimit: input.computeUnitLimit,
+        ...(input.priorityFeeLamports === undefined
+            ? {}
+            : { priorityFeeLamports: input.priorityFeeLamports }),
+        ...(input.setupInstructions === undefined
+            ? {}
+            : { setupInstructions: input.setupInstructions }),
+        instructions: [
+            await transactInstruction({
+                payer: input.feePayer,
+                inputTree: input.inputTree,
+                outputTree: input.outputTree,
+                ownerSigners: input.ownerSigners,
+                data: input.data,
+                ...(input.withdrawal === undefined ? {} : { withdrawal: input.withdrawal }),
+            }),
+        ],
+        sizeShape: {
+            inputs: input.data.inputs.length,
+            outputs: input.data.outputs.length,
+        },
+    });
+}
+export async function buildUnsignedMergeTransaction(input) {
+    checkedAddress(input.tree, "tree");
+    checkedAddress(input.userRecord, "userRecord");
+    return compileUnsignedTransaction({
+        feePayer: input.feePayer,
+        lifetime: input.lifetime,
+        computeUnitLimit: MERGE_TRANSACT_COMPUTE_UNIT_LIMIT,
+        ...(input.priorityFeeLamports === undefined
+            ? {}
+            : { priorityFeeLamports: input.priorityFeeLamports }),
+        instructions: [
+            await mergeTransactInstruction({
+                inputTree: input.tree,
+                outputTree: input.tree,
+                payer: input.feePayer,
+                userRecord: input.userRecord,
+                data: input.data,
+            }),
+        ],
+    });
+}
+function checkedAddress(value, field) {
+    if (typeof value !== "string") {
+        throw new ClientError("CLIENT_INVALID_BASE58", { details: { field } });
+    }
+    try {
+        assertIsAddress(value);
+    }
+    catch {
+        throw new ClientError("CLIENT_INVALID_BASE58", { details: { field } });
+    }
+}
+function checkedSignature(value) {
+    try {
+        assertIsSignature(value);
+    }
+    catch {
+        throw new ClientError("CLIENT_INVALID_BASE58", {
+            details: { field: "signature" },
+        });
+    }
+}
+function isCommitment(value) {
+    return value === "processed" || value === "confirmed" || value === "finalized";
+}
+const COMMITMENT_RANK = Object.freeze({
+    processed: 0,
+    confirmed: 1,
+    finalized: 2,
+});
+function commitmentReached(reached, required) {
+    if (reached === null)
+        return false;
+    return COMMITMENT_RANK[reached] >= COMMITMENT_RANK[required];
+}
+function decodeRpcAccount(account, method) {
+    try {
+        return Object.freeze({
+            owner: account.owner,
+            data: new Uint8Array(getBase64Encoder().encode(account.data[0])),
+            lamports: account.lamports,
+        });
+    }
+    catch (cause) {
+        throw new ClientError("CLIENT_INVALID_RPC_RESPONSE", {
+            details: { method, path: "result.value.data" },
+            cause,
+        });
+    }
+}
+function hasMergeOutputBinding(value) {
+    if (typeof value !== "object" || value === null)
+        return false;
+    const candidate = value;
+    const data = candidate["data"];
+    const outputHash = candidate["outputHash"];
+    const dataOutputHash = typeof data === "object" && data !== null
+        ? data["outputUtxoHash"]
+        : undefined;
+    return (outputHash instanceof Uint8Array &&
+        outputHash.length === 32 &&
+        dataOutputHash instanceof Uint8Array &&
+        dataOutputHash.length === 32);
+}
+function intentMismatch(field) {
+    return new ClientError("CLIENT_INTENT_MISMATCH", { details: { field } });
+}
